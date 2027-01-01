@@ -22,7 +22,7 @@ export interface HistoryEvent {
   data: unknown;
 }
 
-export interface ThreadHistory {
+interface ThreadHistory {
   /** Сводки прежних сжатий, от старых к новым. */
   blocks: SummaryBlock[];
   /** Сообщения владельца: из прежних сжатий и новые. */

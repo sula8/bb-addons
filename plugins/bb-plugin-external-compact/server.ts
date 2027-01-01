@@ -16,7 +16,7 @@ import {
 } from "./src/external-compact.js";
 import { NO_KEYS_MESSAGE, summarizeWithGemini } from "./src/gemini.js";
 import { HISTORY_EVENT_TYPES, type HistoryEvent } from "./src/history.js";
-import { FALLBACK_MODELS, hostContract, isFallbackProvider } from "./src/host-contract.js";
+import { CLI_TIMEOUT_MS, FALLBACK_MODELS, hostContract, isFallbackProvider } from "./src/host-contract.js";
 import type { Summarizer } from "./src/summarizer.js";
 
 /** Больше событий за один запрос bb не отдаёт. */
@@ -24,7 +24,7 @@ const EVENTS_PAGE = 100;
 /** Безопасный размер запроса при окне Gemini около 1M. */
 const GEMINI_REQUEST_TOKENS = 800_000;
 /** Больше срока самого CLI: об истёкшем сроке сообщит машина треда. */
-const HOST_CALL_TIMEOUT_MS = 330_000;
+const HOST_CALL_TIMEOUT_MS = CLI_TIMEOUT_MS + 30_000;
 
 export default async function plugin(bb: BbPluginApi) {
   const pool = poolFor(bb.server?.experimental_dataDir);
@@ -34,7 +34,7 @@ export default async function plugin(bb: BbPluginApi) {
       type: "string",
       default: SUMMARIZER_MODEL,
       label: "Модель внешнего суммаризатора",
-      description: "Модель для внешнего сжатия (по умолчанию gemini-3.6-flash)",
+      description: `Модель Gemini для внешнего сжатия (по умолчанию ${SUMMARIZER_MODEL})`,
     },
     fallbackToThreadProvider: {
       type: "boolean",
@@ -42,7 +42,8 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Запасная модель провайдера треда",
       description:
         `Если Gemini недоступна: треды Codex сжимает ${FALLBACK_MODELS.codex.model}, ` +
-        `треды Claude Code — ${FALLBACK_MODELS["claude-code"].model}. Запрос идёт через подключение из настроек этих CLI и расходует его лимиты`,
+        `треды Claude Code — ${FALLBACK_MODELS["claude-code"].model}. ` +
+        "Запрос идёт через подключение из настроек этих CLI и расходует его лимиты",
     },
     autoArchiveSource: {
       type: "boolean",
@@ -57,7 +58,7 @@ export default async function plugin(bb: BbPluginApi) {
   const getModel = async (): Promise<string> =>
     (await settings.get()).model || SUMMARIZER_MODEL;
   /** Ключи, у которых не исчерпана квота именно этой модели. */
-  const getKeys = async (): Promise<string[]> => pool.keys("gemini", await getModel());
+  const keysFor = (model: string): string[] => pool.keys("gemini", model);
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const getFallbackEnabled = async (): Promise<boolean> =>
@@ -70,7 +71,8 @@ export default async function plugin(bb: BbPluginApi) {
     const { providerId, environmentId } = thread;
     if (!isFallbackProvider(providerId) || environmentId === null) return null;
     if (!(await getFallbackEnabled())) return null;
-    const { name, maxRequestTokens } = FALLBACK_MODELS[providerId];
+    const { cli, model, maxRequestTokens } = FALLBACK_MODELS[providerId];
+    const name = `${cli}, ${model}`;
     return {
       name,
       maxRequestTokens,
@@ -107,19 +109,18 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   const collectStatus = async (threadId?: string): Promise<StatusOutput> => {
-    const keys = await getKeys();
+    const model = await getModel();
+    const geminiKeys = keysFor(model).length;
     const thread = threadId === undefined ? null : await getThread(threadId);
     const fallback = thread === null ? null : await getFallback(thread);
     return {
-      ready: keys.length > 0 || fallback !== null,
-      geminiKeys: keys.length,
-      model: await getModel(),
+      ready: geminiKeys > 0 || fallback !== null,
+      geminiKeys,
+      model,
       fallbackEnabled: await getFallbackEnabled(),
       fallback: fallback?.name ?? null,
       autoArchiveSource: await getAutoArchive(),
-      ...(keys.length === 0
-        ? { note: NO_KEYS_MESSAGE }
-        : {}),
+      ...(geminiKeys === 0 ? { note: NO_KEYS_MESSAGE } : {}),
     };
   };
 
@@ -154,7 +155,7 @@ export default async function plugin(bb: BbPluginApi) {
         name: `Google AI Studio, ${model}`,
         maxRequestTokens: GEMINI_REQUEST_TOKENS,
         summarize: (prompt, signal) =>
-          summarizeWithGemini(prompt, pool.keys("gemini", model), {
+          summarizeWithGemini(prompt, keysFor(model), {
             model,
             signal,
             // С моделью исчерпанная квота не отключает ключ для голосовых плагинов.

@@ -9,9 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { experimental_sanitizeInheritedChildProcessEnv as sanitizeEnv } from "@get-bb/plugin-sdk/host";
 import { errMessage, ExternalCompactError } from "./errors.js";
-import { FALLBACK_MODELS, type FallbackProviderId } from "./host-contract.js";
-
-export const CLI_TIMEOUT_MS = 300_000;
+import { CLI_TIMEOUT_MS, FALLBACK_MODELS, type FallbackProviderId } from "./host-contract.js";
 
 interface Cli {
   command: string;

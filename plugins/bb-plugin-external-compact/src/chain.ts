@@ -12,7 +12,14 @@
  */
 import { errMessage, ExternalCompactError } from "./errors.js";
 import { countLostLiterals } from "./literals.js";
-import { escapeTags, NO_OWNER_MESSAGES, OWNER_INTRO, renderOwner, type OwnerList, type OwnerMessage } from "./owner.js";
+import {
+  escapeTags,
+  NO_OWNER_MESSAGES,
+  OWNER_INTRO,
+  renderOwner,
+  type OwnerList,
+  type OwnerMessage,
+} from "./owner.js";
 import type { Log, Summarize } from "./summarizer.js";
 import { estimateTokens } from "./tokens.js";
 
@@ -25,30 +32,29 @@ export interface SummaryBlock {
 }
 
 /** Доля окна модели треда, выше которой цепочка сливается. */
-export const CHAIN_SHARE_PERCENT = 33;
+const CHAIN_SHARE_PERCENT = 33;
 /** Цель слияния — процент от этой доли: запас, чтобы не сливать каждый раз. */
-export const CHAIN_AIM_PERCENT = 50;
-export const MIN_MERGE_BLOCKS = 2;
+const CHAIN_AIM_PERCENT = 50;
+const MIN_MERGE_BLOCKS = 2;
 /** Сколько неудачных ответов допустимо за одно сжатие, на все группы вместе. */
-export const MERGE_ATTEMPTS = 4;
+const MERGE_ATTEMPTS = 4;
 /**
  * Сколько точных значений может пропасть при слиянии, в процентах. Часть пропадает
  * законно: старое значение, которое заменила более поздняя сводка.
  */
-export const MERGE_MAX_LOST_PERCENT = 20;
+const MERGE_MAX_LOST_PERCENT = 20;
 /** Меньше этого — не отказ: при малом числе значений процент ничего не говорит. */
-export const MERGE_MIN_LOST = 5;
+const MERGE_MIN_LOST = 5;
 /** Общий лимит на все слияния одного сжатия. */
-export const MERGE_TIMEOUT_MS = 180_000;
+const MERGE_TIMEOUT_MS = 180_000;
 /** Окно модели, если bb его не сообщил. */
 export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
-const TAG = "external-compact-block";
 /** Блок сводки, сообщение владельца или отметка о пропущенных сообщениях. */
 const PART_PATTERN =
   /^<external-compact-(block|owner|skipped) (?:(?:depth|count)="(\d+)" )?threads="([\w,-]+)">\n([\s\S]*?)\n<\/external-compact-\1>$/gm;
 
-/** Вступление сообщения продолжения: всё, что стоит перед первым блоком. */
+/** Вступление сообщения-продолжения; по нему же плагин узнаёт своё сообщение. */
 const continuationHeader = (sourceThreadId: string): string =>
   [
     `Продолжение сжатого треда @thread:${sourceThreadId}.`,
@@ -60,8 +66,9 @@ const continuationHeader = (sourceThreadId: string): string =>
     "",
   ].join("\n");
 
-export function renderBlock(block: SummaryBlock): string {
-  return `<${TAG} depth="${block.depth}" threads="${block.threads.join(",")}">\n${escapeTags(block.text)}\n</${TAG}>`;
+function renderBlock(block: SummaryBlock): string {
+  const { depth, threads, text } = block;
+  return `<external-compact-block depth="${depth}" threads="${threads.join(",")}">\n${escapeTags(text)}\n</external-compact-block>`;
 }
 
 export const renderChain = (blocks: readonly SummaryBlock[]): string =>
@@ -115,7 +122,7 @@ export function parseContinuationMessage(
   return { blocks, owner: { messages, skipped, skippedThreads }, rest: rest.join("\n\n") };
 }
 
-export interface MergePlan {
+interface MergePlan {
   /** Позиция первого блока группы в цепочке. */
   start: number;
   count: number;

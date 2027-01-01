@@ -2,9 +2,7 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { CLIS, summarizeWithCli } from "./src/cli.js";
 import { errMessage, ExternalCompactError } from "./src/errors.js";
-import { hostContract } from "./src/host-contract.js";
-
-const HOST_CODES = ["cli_failed", "invalid_response", "truncated", "timed_out"] as const;
+import { hostContract, hostErrorCode } from "./src/host-contract.js";
 
 export default experimental_defineHostEntry({
   contract: hostContract,
@@ -17,8 +15,8 @@ export default experimental_defineHostEntry({
         });
         return { ok: true as const, text };
       } catch (e) {
-        const known = e instanceof ExternalCompactError ? HOST_CODES.find((code) => code === e.code) : undefined;
-        return { ok: false as const, code: known ?? "cli_failed", message: errMessage(e) };
+        const code = hostErrorCode.safeParse(e instanceof ExternalCompactError ? e.code : null);
+        return { ok: false as const, code: code.data ?? "cli_failed", message: errMessage(e) };
       }
     },
   },

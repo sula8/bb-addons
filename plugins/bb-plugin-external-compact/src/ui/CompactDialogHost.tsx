@@ -31,7 +31,9 @@ export function CompactDialogHost() {
         if (cancelled) return;
         const gemini = `Google AI Studio, ${status.model}`;
         setRecipients(
-          status.fallback === null ? gemini : `${gemini}; при её недоступности — ${status.fallback}, через подключение из его настроек`,
+          status.fallback === null
+            ? gemini
+            : `${gemini}; при её недоступности — ${status.fallback}, через подключение из его настроек`,
         );
       },
       () => {},

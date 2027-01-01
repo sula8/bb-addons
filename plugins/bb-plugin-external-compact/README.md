@@ -4,7 +4,8 @@ Compress a cooled-off bb thread **outside** the provider session: Gemini
 summarizes the history via AI Studio, and the conversation continues in a new
 thread, so the expensive model never re-reads the old context. When Gemini is
 unavailable, a small model of the thread's own provider does it instead. Repeated
-compactions keep earlier summaries instead of retelling them. Spec: [docs/specs/external-compact.md](../../docs/specs/external-compact.md).
+compactions keep earlier summaries instead of retelling them. Spec:
+[docs/specs/external-compact.md](../../docs/specs/external-compact.md).
 
 ```bash
 bb external-compact <thread-id>   # compact a thread, continue in a new one
@@ -41,8 +42,8 @@ bb external-compact status        # keys, model, readiness
    attempts; whatever cannot be merged stays as it was.
 5. A new thread spawns in the same project and environment with the source
    thread's provider, model and `reasoningLevel`. Its first message holds your
-   own messages, the chain and links to the source threads; the next compaction reads the chain
-   from there. For `acp-devin` with an unknown model or `reasoningLevel`, the
+   own messages, the chain and links to the source threads; the next compaction
+   reads them from there. For `acp-devin` with an unknown model or `reasoningLevel`, the
    plugin refuses (`spawn_failed`) before reading or sending the history.
 
 On an invalid key, 401, 403, 429, 5xx or a network failure the next key is tried;
@@ -73,7 +74,8 @@ The request runs through the `codex` or `claude` CLI on the thread's machine,
 with the login and endpoint that CLI is configured with (a proxy, if you set one),
 in an empty temporary directory, without saving a session. Command, file and web
 tools are turned off, and so are MCP servers: for Codex each one is disabled by
-name, and if their list cannot be read the request is not sent. A failed CLI call is `cli_failed`.
+name, and if their list cannot be read the request is not sent. A failed CLI call
+is `cli_failed`.
 
 Keys only ever travel in the `x-goog-api-key` request header — never in logs,
 errors, or RPC output.
@@ -88,8 +90,8 @@ errors, or RPC output.
   has expired (`usage.compactionOfferAt` in the past). Polls `threads.context`
   at most once per 60s and only for idle/error threads.
 - Progress and result surface as toasts; the success toast names the model that
-  made the summaries and has an «Открыть»
-  button navigating to the continuation thread.
+  made the summaries and has an «Открыть» button navigating to the continuation
+  thread.
 
 ## Checks
 

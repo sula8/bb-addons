@@ -190,7 +190,7 @@ export function continuationSpawnArgs(target: ContinuationTarget, prompt: string
 const COMPACT_TITLE_PREFIX = "[compact] ";
 
 /** Повторное сжатие не наращивает префикс. */
-export function continuationTitle(title: string): string {
+function continuationTitle(title: string): string {
   return title.startsWith(COMPACT_TITLE_PREFIX) ? title : `${COMPACT_TITLE_PREFIX}${title}`;
 }
 
