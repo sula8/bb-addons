@@ -366,7 +366,7 @@ import {
   type T,
 } from "./src/i18n/index.js";
 import { KbService, parseKbConfig, type KbConfig } from "./src/kb.js";
-import { verifyInstalledBuild } from "./src/build-check.js";
+import { formatBuildMatchLog, verifyInstalledBuild } from "./src/build-check.js";
 import {
   assertGraphAllowsDirectAction,
   normalizeWorkGraphMode,
@@ -4624,7 +4624,7 @@ export async function createPlugin(
     if (buildCheck.outcome !== "MATCH") {
       bb.log.warn(`orchestrator: installed build check [${buildCheck.outcome}]: ${buildCheck.details}`);
     } else {
-      bb.log.info?.(`orchestrator: installed build matches code (${buildCheck.expectedCommit?.slice(0, 8)})`);
+      bb.log.info?.(formatBuildMatchLog(buildCheck));
     }
   }).catch(() => {});
   const janitorStore = new JanitorStore(db);
