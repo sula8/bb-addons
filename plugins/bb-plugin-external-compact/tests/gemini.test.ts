@@ -1,17 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { SUMMARIZER_MODEL } from "../src/contract.js";
 import { ExternalCompactError } from "../src/errors.js";
-import { mapGeminiHttpError, summarizeWithGemini } from "../src/gemini.js";
+import { mapGeminiHttpError, OVERLOAD_PAUSES_MS, summarizeWithGemini } from "../src/gemini.js";
 
 describe("mapGeminiHttpError (таблица ответов шлюзов)", () => {
   it("429 → следующий ключ", () => {
     expect(mapGeminiHttpError(429)).toEqual({ code: "rate_limited", tryNextKey: true });
   });
-  it("403 → следующий ключ; 400/404 → не повторять; 5xx → следующий ключ", () => {
+  it("403 и 5xx → следующий ключ; 400, 404 и 503 → нет", () => {
     expect(mapGeminiHttpError(403).tryNextKey).toBe(true);
     expect(mapGeminiHttpError(400)).toEqual({ code: "gemini_rejected", tryNextKey: false });
     expect(mapGeminiHttpError(404)).toEqual({ code: "gemini_rejected", tryNextKey: false });
-    expect(mapGeminiHttpError(503)).toEqual({ code: "rate_limited", tryNextKey: true });
+    expect(mapGeminiHttpError(500)).toEqual({ code: "rate_limited", tryNextKey: true });
+    expect(mapGeminiHttpError(503)).toEqual({ code: "rate_limited", tryNextKey: false });
   });
 });
 
@@ -76,15 +77,35 @@ describe("summarizeWithGemini", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("503 → фолбэк на следующий ключ", async () => {
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
-      .mockResolvedValueOnce(okResponse("ok-after-503"));
+  const overloaded = async () => new Response("overloaded", { status: 503 });
+  const usedKeys = (fetchImpl: { mock: { calls: Parameters<typeof fetch>[] } }) =>
+    fetchImpl.mock.calls.map(([, init]) => (init?.headers as Record<string, string>)["x-goog-api-key"]);
+
+  it("503 → повтор после паузы тем же ключом", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => okResponse("ok-after-503")).mockImplementationOnce(overloaded);
     await expect(
-      summarizeWithGemini("hist", ["k1", "k2"], { fetchImpl }),
+      summarizeWithGemini("hist", ["k1", "k2"], { fetchImpl, overloadPausesMs: [1, 1] }),
     ).resolves.toBe("ok-after-503");
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(usedKeys(fetchImpl)).toEqual(["k1", "k1"]);
+  });
+
+  it("долгая перегрузка → три запроса, остальные ключи не расходуются", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(overloaded);
+    const report = vi.fn();
+    await expect(
+      summarizeWithGemini("hist", ["k1", "k2", "k3", "k4"], { fetchImpl, report, overloadPausesMs: [1, 1] }),
+    ).rejects.toMatchObject({ code: "rate_limited" });
+    expect(report).not.toHaveBeenCalled();
+    expect(usedKeys(fetchImpl)).toEqual(["k1", "k1", "k1"]);
+    expect(OVERLOAD_PAUSES_MS).toHaveLength(2);
+  });
+
+  it("срок истёк во время паузы → timed_out без нового запроса", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(overloaded);
+    await expect(
+      summarizeWithGemini("hist", ["k1"], { fetchImpl, overloadPausesMs: [5_000], signal: AbortSignal.timeout(20) }),
+    ).rejects.toMatchObject({ code: "timed_out" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("403 (квота/доступ) → фолбэк на следующий ключ", async () => {

@@ -11,6 +11,7 @@
  * которое могло бы разойтись с тредом, нет.
  */
 import { errMessage, ExternalCompactError } from "./errors.js";
+import { countLostLiterals } from "./literals.js";
 import { estimateTokens } from "./tokens.js";
 
 export interface SummaryBlock {
@@ -33,7 +34,15 @@ export const CHAIN_SHARE_PERCENT = 33;
 /** Цель слияния — процент от этой доли: запас, чтобы не сливать каждый раз. */
 export const CHAIN_AIM_PERCENT = 50;
 export const MIN_MERGE_BLOCKS = 2;
+/** Сколько неудачных ответов допустимо за одно сжатие, на все группы вместе. */
 export const MERGE_ATTEMPTS = 4;
+/**
+ * Сколько точных значений может пропасть при слиянии, в процентах. Часть пропадает
+ * законно: старое значение, которое заменила более поздняя сводка.
+ */
+export const MERGE_MAX_LOST_PERCENT = 20;
+/** Меньше этого — не отказ: при малом числе значений процент ничего не говорит. */
+export const MERGE_MIN_LOST = 5;
 /** Общий лимит на все слияния одного сжатия. */
 export const MERGE_TIMEOUT_MS = 180_000;
 /** Окно модели, если bb его не сообщил. */
@@ -65,6 +74,10 @@ export function renderBlock(block: SummaryBlock): string {
 
 export const renderChain = (blocks: readonly SummaryBlock[]): string =>
   blocks.map(renderBlock).join("\n\n");
+
+/** Сколько токенов блоки займут в сообщении. */
+export const sizeOf = (blocks: readonly SummaryBlock[]): number =>
+  blocks.reduce((sum, b) => sum + estimateTokens(renderBlock(b)), 0);
 
 /** Первое сообщение треда-продолжения. */
 export function buildContinuationMessage(
@@ -109,16 +122,20 @@ export interface MergePlan {
 /**
  * Самая старая группа соседних блоков одной глубины между первым и последним.
  * В группу входит столько блоков, сколько нужно для цели, но не меньше двух.
- * null — цепочка в пределах доли или сливать нечего.
+ * Поиск идёт с позиции `from`. null — цепочка в пределах доли или сливать нечего.
  */
-export function planMerge(blocks: readonly SummaryBlock[], contextWindow: number): MergePlan | null {
-  const sizes = blocks.map((b) => estimateTokens(renderBlock(b)));
+export function planMerge(
+  blocks: readonly SummaryBlock[],
+  contextWindow: number,
+  from = 1,
+): MergePlan | null {
+  const sizes = blocks.map((b) => sizeOf([b]));
   const total = sizes.reduce((a, b) => a + b, 0);
   const share = Math.floor((contextWindow * CHAIN_SHARE_PERCENT) / 100);
   if (total <= share) return null;
   const aim = Math.floor((share * CHAIN_AIM_PERCENT) / 100);
   const last = blocks.length - 1;
-  for (let start = 1; start < last; ) {
+  for (let start = from; start < last; ) {
     let end = start + 1;
     while (end < last && blocks[end].depth === blocks[start].depth) end++;
     if (end - start >= MIN_MERGE_BLOCKS) {
@@ -156,49 +173,21 @@ export function buildMergePrompt(group: readonly SummaryBlock[], targetTokens: n
   ].join("\n");
 }
 
-/** Одно слияние: при обрезанном или не сократившемся ответе группа уменьшается. */
-async function mergeGroup(
-  blocks: readonly SummaryBlock[],
-  plan: MergePlan,
-  summarize: Summarize,
-  signal: AbortSignal,
-): Promise<SummaryBlock[]> {
-  const size = (part: readonly SummaryBlock[]): number =>
-    part.reduce((sum, b) => sum + estimateTokens(renderBlock(b)), 0);
-  let count = plan.count;
-  for (let attempt = 1; ; attempt++) {
-    const group = blocks.slice(plan.start, plan.start + count);
-    const untouched = [...blocks.slice(0, plan.start), ...blocks.slice(plan.start + count)];
-    let failure: ExternalCompactError;
-    try {
-      const text = await summarize(buildMergePrompt(group, plan.aim - size(untouched)), signal);
-      // Ответ, пришедший после срока, не принимаем: лимит общий для всех слияний.
-      signal.throwIfAborted();
-      const merged: SummaryBlock = {
-        depth: group[0].depth + 1,
-        threads: [...new Set(group.flatMap((b) => b.threads))],
-        text,
-      };
-      if (size([merged]) < size(group)) {
-        return [...blocks.slice(0, plan.start), merged, ...blocks.slice(plan.start + count)];
-      }
-      failure = new ExternalCompactError("invalid_response", "слияние не сократило цепочку");
-    } catch (e) {
-      if (!(e instanceof ExternalCompactError) || e.code !== "truncated") throw e;
-      failure = e;
-    }
-    if (count === MIN_MERGE_BLOCKS || attempt === MERGE_ATTEMPTS) throw failure;
-    // Последняя попытка — всегда пара: самый дешёвый вариант.
-    count =
-      attempt === MERGE_ATTEMPTS - 1
-        ? MIN_MERGE_BLOCKS
-        : Math.max(MIN_MERGE_BLOCKS, Math.floor(count / 2));
-  }
+/** Почему слияние нельзя принять. null — можно. Сами значения не называет: журнал их не хранит. */
+function rejectReason(group: readonly SummaryBlock[], merged: SummaryBlock): string | null {
+  if (sizeOf([merged]) >= sizeOf(group)) return "не сократило цепочку";
+  // ID исходных тредов хранятся в самом блоке, в тексте они не нужны.
+  const source = group.map((b) => b.text).join("\n");
+  const { lost, total } = countLostLiterals(source, merged.text, merged.threads);
+  const tooMany = lost >= MERGE_MIN_LOST && lost * 100 > total * MERGE_MAX_LOST_PERCENT;
+  return tooMany ? `потеряло ${lost} из ${total} точных значений` : null;
 }
 
 /**
- * Сливает группы, пока цепочка не уложится в долю окна, не кончатся группы или
- * время. Слияние необязательно: при сбое остаётся последняя удачная цепочка.
+ * Сливает группы, пока цепочка не уложится в долю окна, не кончатся группы,
+ * попытки или время. Негодный ответ — повод взять группу вдвое меньше, затем
+ * пару; если не вышла и она, пара остаётся как есть, а очередь переходит дальше.
+ * Слияние необязательно: при сбое остаётся последняя удачная цепочка.
  */
 export async function mergeChain(
   blocks: readonly SummaryBlock[],
@@ -206,15 +195,52 @@ export async function mergeChain(
 ): Promise<SummaryBlock[]> {
   const signal = AbortSignal.timeout(opts.timeoutMs ?? MERGE_TIMEOUT_MS);
   let chain = [...blocks];
-  for (let plan = planMerge(chain, opts.contextWindow); plan; plan = planMerge(chain, opts.contextWindow)) {
+  let from = 1;
+  let limit = Infinity;
+  let failures = 0;
+  for (;;) {
+    const plan = planMerge(chain, opts.contextWindow, from);
+    if (plan === null) return chain;
+    const end = plan.start + Math.min(plan.count, limit);
+    const group = chain.slice(plan.start, end);
+    const untouched = [...chain.slice(0, plan.start), ...chain.slice(end)];
+    let reason: string | null;
     try {
-      const next = await mergeGroup(chain, plan, opts.summarize, signal);
-      opts.log.info(`external-compact: слияние сводок, блоков было ${chain.length}, стало ${next.length}`);
-      chain = next;
+      const text = await opts.summarize(buildMergePrompt(group, plan.aim - sizeOf(untouched)), signal);
+      // Ответ, пришедший после срока, не принимаем: лимит общий для всех слияний.
+      signal.throwIfAborted();
+      const merged: SummaryBlock = {
+        depth: group[0].depth + 1,
+        threads: [...new Set(group.flatMap((b) => b.threads))],
+        text,
+      };
+      reason = rejectReason(group, merged);
+      if (reason === null) {
+        const before = chain.length;
+        chain = [...chain.slice(0, plan.start), merged, ...chain.slice(end)];
+        opts.log.info(`external-compact: слияние сводок, блоков было ${before}, стало ${chain.length}`);
+        limit = Infinity;
+        continue;
+      }
     } catch (e) {
-      opts.log.warn(`external-compact: слияние сводок остановлено, цепочка сохранена: ${errMessage(e)}`);
-      break;
+      if (!(e instanceof ExternalCompactError) || e.code !== "truncated") {
+        opts.log.warn(`external-compact: слияние сводок остановлено, цепочка сохранена: ${errMessage(e)}`);
+        return chain;
+      }
+      reason = "оборвано по лимиту вывода";
+    }
+    failures++;
+    opts.log.warn(
+      `external-compact: слияние ${group.length} сводок отклонено (${failures} из ${MERGE_ATTEMPTS}): ${reason}`,
+    );
+    if (failures === MERGE_ATTEMPTS) return chain;
+    if (group.length > MIN_MERGE_BLOCKS) {
+      // Предпоследняя попытка — сразу пара: последняя нужна блокам после неё.
+      const half = failures >= MERGE_ATTEMPTS - 2 ? 0 : Math.floor(group.length / 2);
+      limit = Math.max(MIN_MERGE_BLOCKS, half);
+    } else {
+      from = plan.start + group.length;
+      limit = Infinity;
     }
   }
-  return chain;
 }

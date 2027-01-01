@@ -37,12 +37,12 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  const getKeys = async (): Promise<string[]> =>
-    pool.keys("gemini");
   const getAutoArchive = async (): Promise<boolean> =>
     (await settings.get()).autoArchiveSource ?? false;
   const getModel = async (): Promise<string> =>
     (await settings.get()).model || SUMMARIZER_MODEL;
+  /** Ключи, у которых не исчерпана квота именно этой модели. */
+  const getKeys = async (): Promise<string[]> => pool.keys("gemini", await getModel());
 
   const collectStatus = async (): Promise<StatusOutput> => {
     const keys = await getKeys();
@@ -94,12 +94,16 @@ export default async function plugin(bb: BbPluginApi) {
         afterSeq = String(rows[rows.length - 1].seq);
       }
     },
-    summarize: async (prompt, signal) =>
-      summarizeWithGemini(prompt, await getKeys(), {
-        model: await getModel(),
+    summarize: async (prompt, signal) => {
+      const model = await getModel();
+      return summarizeWithGemini(prompt, pool.keys("gemini", model), {
+        model,
         signal,
-        report: (key, status) => pool.record(key, status === 200 ? "ok" : classify(status)),
-      }),
+        // С моделью исчерпанная квота не отключает ключ для голосовых плагинов.
+        report: (key, status) =>
+          pool.record(key, status === 200 ? "ok" : classify(status), 0, undefined, model),
+      });
+    },
     spawnContinuation: async (target, prompt) => {
       if (!target.projectId) {
         throw new ExternalCompactError(
@@ -184,8 +188,4 @@ export default async function plugin(bb: BbPluginApi) {
       },
     }),
   );
-
-  bb.onDispose(() => {
-    bb.log.info("bb-plugin-external-compact disposed");
-  });
 }

@@ -32,8 +32,11 @@ bb external-compact status        # keys, model, readiness
    reference only and stay as they were.
 4. When the chain exceeds 33% of the thread model's context window, adjacent
    blocks of equal depth are merged, oldest group first. The first and last
-   blocks are never merged. A merge is kept only if it is shorter. All merges
-   share a three-minute limit, and a failed merge leaves the chain as it was.
+   blocks are never merged. A merge is kept only if it is shorter and still has
+   the exact values of its sources (numbers, paths, names, hashes): losing five
+   or more of them and over 20% rejects it. A rejected merge is retried with a
+   smaller group. All merges share a three-minute limit and four failed
+   attempts; whatever cannot be merged stays as it was.
 5. A new thread spawns in the same project and environment with the source
    thread's provider, model and `reasoningLevel`. Its first message holds the
    chain and links to the source threads; the next compaction reads the chain
@@ -41,8 +44,10 @@ bb external-compact status        # keys, model, readiness
    plugin refuses (`spawn_failed`) before reading history or calling Gemini.
 
 On an invalid key, 401, 403, 429, 5xx or a network failure the next key is tried;
-other 400s and 404 are not retried. A summary cut off by the output limit is an
-error (`truncated`), never a result.
+other 400s and 404 are not retried. A 503 means the model itself is overloaded, so
+the key stays: up to two retries after 5 and 20 seconds. An exhausted quota pauses
+the key for this model only, so voice plugins keep using it. A summary cut off by
+the output limit is an error (`truncated`), never a result.
 
 Keys only ever travel in the `x-goog-api-key` request header — never in logs,
 errors, or RPC output.

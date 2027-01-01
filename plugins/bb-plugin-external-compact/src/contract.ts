@@ -45,8 +45,6 @@ export const contract = defineRpcContract({
   },
 });
 
-export type CompactThreadInput = z.infer<typeof compactThreadInputSchema>;
-export type CompactThreadOutput = z.infer<typeof compactThreadOutputSchema>;
 export type StatusOutput = z.infer<typeof statusOutputSchema>;
 
 /** Модель-суммаризатор (спека «Модель и доступ»). */

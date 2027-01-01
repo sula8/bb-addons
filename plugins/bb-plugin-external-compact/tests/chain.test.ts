@@ -111,7 +111,8 @@ describe("mergeChain", () => {
         return "a".repeat(100_000);
       },
     });
-    expect(sizes).toEqual([10, 5, 2]);
+    // Пара не вышла — последняя попытка достаётся блокам после неё.
+    expect(sizes).toEqual([10, 5, 2, 8]);
     expect(out).toEqual(chain);
   });
 
@@ -125,6 +126,92 @@ describe("mergeChain", () => {
     const out = await mergeChain(chain, { contextWindow: SMALL, summarize, log: LOG });
     expect(out[1]).toMatchObject({ depth: 1, threads: ["thr_1", "thr_2"] });
     expect(out.slice(2)).toEqual(chain.slice(3));
+  });
+
+  /** Сводка с десятью точными значениями и ходом работы, который можно сократить. */
+  const valued = (i: number): SummaryBlock => ({
+    ...block(0, `${i}`),
+    text: Array.from({ length: 10 }, (_, k) => `- svc-${i}${k}.port = 7${i}${k}42`).join("\n") + "\n" + "ход ".repeat(900),
+  });
+  const valuesIn = (prompt: string) => prompt.match(/- svc-\S+ = \d+/g) ?? [];
+
+  it("потеряны точные значения → меньшая группа, потеря не принимается", async () => {
+    const chain = Array.from({ length: 10 }, (_, i) => valued(i));
+    const sizes: number[] = [];
+    const warn = vi.fn();
+    const out = await mergeChain(chain, {
+      contextWindow: SMALL,
+      log: { ...LOG, warn },
+      // Больше двух сводок сразу «модель» не удерживает.
+      summarize: async (prompt) => {
+        sizes.push(prompt.split("</external-compact-block>").length - 1);
+        return valuesIn(prompt).slice(0, 20).join("\n");
+      },
+    });
+    expect(sizes.slice(0, 3)).toEqual([8, 4, 2]);
+    expect(warn.mock.calls[0][0]).toContain("слияние 8 сводок отклонено (1 из 4): потеряло 120 из 160");
+    const text = out.map((b) => b.text).join("\n");
+    for (const b of chain) for (const v of valuesIn(b.text)) expect(text).toContain(v);
+  });
+
+  it("все попытки теряют значения → цепочка прежняя, в журнале только числа", async () => {
+    const chain = Array.from({ length: 4 }, (_, i) => valued(i));
+    const warn = vi.fn();
+    const out = await mergeChain(chain, {
+      contextWindow: SMALL,
+      log: { ...LOG, warn },
+      summarize: async () => "Заданы порты и другие параметры.",
+    });
+    expect(out).toEqual(chain);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("потеряло 40 из 40");
+    expect(warn.mock.calls[0][0]).not.toContain("svc-");
+  });
+
+  it("пара, которая не сливается, не мешает блокам после неё", async () => {
+    const chain = Array.from({ length: 6 }, (_, i) => valued(i));
+    const sizes: number[] = [];
+    const out = await mergeChain(chain, {
+      contextWindow: SMALL,
+      log: LOG,
+      summarize: async (prompt) => {
+        sizes.push(prompt.split("</external-compact-block>").length - 1);
+        return prompt.includes("svc-10.port") ? "Порты заданы." : valuesIn(prompt).join("\n");
+      },
+    });
+    expect(sizes).toEqual([4, 2, 2]);
+    expect(out.map((b) => b.threads)).toEqual([["thr_0"], ["thr_1"], ["thr_2"], ["thr_3", "thr_4"], ["thr_5"]]);
+  });
+
+  it("и в большой группе последняя попытка достаётся блокам после пары", async () => {
+    const chain = Array.from({ length: 19 }, (_, i) => valued(i));
+    const sizes: number[] = [];
+    const out = await mergeChain(chain, {
+      contextWindow: SMALL,
+      log: LOG,
+      summarize: async (prompt) => {
+        sizes.push(prompt.split("</external-compact-block>").length - 1);
+        return prompt.includes("svc-10.port") ? "Порты заданы." : valuesIn(prompt).join("\n");
+      },
+    });
+    expect(sizes).toEqual([17, 8, 2, 15]);
+    expect(depths(out)).toEqual([0, 0, 0, 1, 0]);
+  });
+
+  it("мало точных значений → пропажа одного не повод для отказа", async () => {
+    const chain = Array.from({ length: 4 }, (_, i) => ({ ...block(0, `${i}`), text: `порт ${i}8080 ` + "ход ".repeat(900) }));
+    const out = await mergeChain(chain, { contextWindow: SMALL, summarize: async () => "порт 28080", log: LOG });
+    expect(out).toHaveLength(3);
+  });
+
+  it("потеря в пределах порога принимается: старые значения заменены новыми", async () => {
+    const chain = Array.from({ length: 4 }, (_, i) => valued(i));
+    const out = await mergeChain(chain, {
+      contextWindow: SMALL,
+      log: LOG,
+      summarize: async (prompt) => valuesIn(prompt).slice(0, 16).join("\n"),
+    });
+    expect(out).toHaveLength(3);
   });
 
   it("сбой сети не повторяется и не портит цепочку", async () => {

@@ -2,15 +2,19 @@
  * Запрос к AI Studio. Ключ уходит только в заголовок x-goog-api-key и не
  * попадает в логи, ошибки и RPC-ответы.
  */
+import { setTimeout as sleep } from "node:timers/promises";
 import { SUMMARIZER_MODEL } from "./contract.js";
 import { ExternalCompactError, type CompactErrorCode } from "./errors.js";
 
 export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 export const SUMMARIZE_TIMEOUT_MS = 180_000;
+/** Паузы перед повторами при 503, на все ключи вместе: перегружена модель, а не ключ. */
+export const OVERLOAD_PAUSES_MS: readonly number[] = [5_000, 20_000];
 
 /**
  * 429 — квота, 403 — ключ без доступа, 5xx — временный сбой: следующий ключ
- * может ответить. 404 (модель снята) и 400 (запрос не принят) не повторяются.
+ * может ответить. 503 (модель перегружена) от ключа не зависит, 404 (модель
+ * снята) и 400 (запрос не принят) не повторяются.
  */
 export interface GeminiHttpErrorInfo {
   code: CompactErrorCode;
@@ -18,6 +22,7 @@ export interface GeminiHttpErrorInfo {
   tryNextKey: boolean;
 }
 export function mapGeminiHttpError(status: number): GeminiHttpErrorInfo {
+  if (status === 503) return { code: "rate_limited", tryNextKey: false };
   if (status === 429 || status === 403 || status >= 500) return { code: "rate_limited", tryNextKey: true };
   return { code: "gemini_rejected", tryNextKey: false };
 }
@@ -66,6 +71,8 @@ export interface SummarizeOptions {
   fetchImpl?: typeof fetch;
   apiBase?: string;
   model?: string;
+  /** Подмена пауз при 503 в тестах. */
+  overloadPausesMs?: readonly number[];
 }
 
 /** Один запрос `generateContent` с переходом на следующий ключ при сбое. */
@@ -79,11 +86,12 @@ export async function summarizeWithGemini(
   const checkDeadline = (): void => {
     if (opts.signal?.aborted) throw new ExternalCompactError("timed_out", "истёк срок запроса к Gemini");
   };
+  const pauses = [...(opts.overloadPausesMs ?? OVERLOAD_PAUSES_MS)];
   let lastError = new ExternalCompactError("no_keys", "Нет доступных ключей Gemini");
   for (const key of keys) {
     let res: Response | null = null;
     let body = "";
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (;;) {
       checkDeadline();
       const timeout = AbortSignal.timeout(SUMMARIZE_TIMEOUT_MS);
       try {
@@ -104,8 +112,9 @@ export async function summarizeWithGemini(
         res = null;
         break;
       }
-      if (res.status !== 503 || attempt === 2) break;
-      await new Promise((r) => setTimeout(r, 1500));
+      const pause = res.status === 503 ? pauses.shift() : undefined;
+      if (pause === undefined) break;
+      await sleep(pause, undefined, { signal: opts.signal }).catch(checkDeadline);
     }
     if (res === null) {
       opts.report?.(key, 503);
@@ -123,7 +132,8 @@ export async function summarizeWithGemini(
       return completeText(data);
     }
     const badKey = res.status === 401 || /API_KEY_INVALID|API key not valid/i.test(body);
-    opts.report?.(key, badKey ? 401 : res.status);
+    // Перегрузка модели — не сбой ключа.
+    if (res.status !== 503) opts.report?.(key, badKey ? 401 : res.status);
     const info = mapGeminiHttpError(res.status);
     lastError = new ExternalCompactError(
       info.code,

@@ -9,6 +9,7 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   mergeChain,
   renderChain,
+  sizeOf,
   type Log,
   type Summarize,
   type SummaryBlock,
@@ -53,8 +54,8 @@ export function buildSummaryPrompt(earlier: readonly SummaryBlock[], history: st
     "# История, которую нужно сжать",
     "",
     history,
-    // Правила стоят после истории: до неё модель их теряла и копировала в блок весь
-    // накопленный список. Полнота идёт первой: один запрет повторов ведёт к пропускам.
+    // Правила стоят после истории: перед длинной историей модель их не удерживает.
+    // Полнота идёт первой: один запрет повторов ведёт к пропускам.
     ...(earlier.length === 0
       ? []
       : [
@@ -73,7 +74,7 @@ function referenceBlocks(blocks: readonly SummaryBlock[]): SummaryBlock[] {
   let start = blocks.length;
   let used = 0;
   while (start > 0) {
-    used += estimateTokens(renderChain([blocks[start - 1]]));
+    used += sizeOf([blocks[start - 1]]);
     if (used > MAX_REFERENCE_TOKENS) break;
     start--;
   }

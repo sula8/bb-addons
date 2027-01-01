@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { parseContinuationMessage } from "../src/chain.js";
+import { SUMMARIZER_MODEL } from "../src/contract.js";
 
 const pool = vi.hoisted(() => ({ keys: vi.fn(() => ["key-SECRET"]), record: vi.fn() }));
 vi.mock("@bb-addons/voice-keys", () => ({
@@ -35,7 +36,6 @@ async function setup() {
     log: { info: (m: string) => logs.push(m), warn: (m: string) => logs.push(m) },
     rpc: { register: (_contract: unknown, rpc: Rpc) => (registered.rpc = rpc) },
     cli: { register: (cli: Cli) => (registered.cli = cli) },
-    onDispose: () => {},
     sdk: {
       threads: {
         get: async () => ({ projectId: "proj", environmentId: "env", providerId: "codex", title: "T" }),
@@ -80,7 +80,8 @@ it("RPC: вся история из журнала событий → Gemini →
   expect(parseContinuationMessage(spawn.mock.calls[0][0].prompt ?? "")?.blocks).toEqual([
     { depth: 0, threads: ["thr_src"], text: "СВОДКА" },
   ]);
-  expect(pool.record).toHaveBeenCalledWith("key-SECRET", "ok");
+  expect(pool.keys).toHaveBeenCalledWith("gemini", SUMMARIZER_MODEL);
+  expect(pool.record).toHaveBeenCalledWith("key-SECRET", "ok", 0, undefined, SUMMARIZER_MODEL);
 });
 
 it("CLI: сбой Gemini → код 1, ключа нет ни в выводе, ни в логе", async () => {
@@ -95,4 +96,6 @@ it("CLI: сбой Gemini → код 1, ключа нет ни в выводе, �
   expect(logs.length).toBeGreaterThan(0);
   expect(JSON.stringify([out, logs])).not.toContain("key-SECRET");
   expect(spawn).not.toHaveBeenCalled();
+  // Пауза из-за квоты — только для этой модели.
+  expect(pool.record).toHaveBeenLastCalledWith("key-SECRET", "status-429", 0, undefined, SUMMARIZER_MODEL);
 });
