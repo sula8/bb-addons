@@ -9,11 +9,22 @@ export function estimateTokens(text: string): number {
   return Math.ceil(ascii / 3) + (text.length - ascii);
 }
 
-/** Вырезает середину длинного текста, явно отмечая пропуск. */
+const ELISION = /\n\[… пропущено (\d+) символов …\]\n/;
+
+/**
+ * Вырезает середину длинного текста, явно отмечая пропуск. Отметка в предел не
+ * входит, а при повторном сокращении число в ней растёт.
+ */
 export function elideMiddle(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const half = Math.floor(maxChars / 2);
-  return `${text.slice(0, half)}\n[… пропущено ${text.length - 2 * half} символов …]\n${text.slice(-half)}`;
+  const earlier = ELISION.exec(text);
+  const head = earlier ? text.slice(0, earlier.index) : text;
+  const tail = earlier ? text.slice(earlier.index + earlier[0].length) : text;
+  if (earlier && head.length <= half && tail.length <= half) return text;
+  const kept = head.slice(0, half).length + tail.slice(-half).length;
+  const original = earlier ? head.length + tail.length + Number(earlier[1]) : text.length;
+  return `${head.slice(0, half)}\n[… пропущено ${original - kept} символов …]\n${tail.slice(-half)}`;
 }
 
 /** Делит текст без потерь на части не больше maxTokens, по возможности по строкам. */

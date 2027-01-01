@@ -449,7 +449,7 @@ Two-stage consolidation for `bb memory` and Markdown knowledge bases: a 0-token 
 
 ### `external-compact`
 
-Compresses cooled-off bb threads outside the provider session via AI Studio Gemini (configurable `model`, default `gemini-3.6-flash`, shared key rotation). Each compaction summarizes only new history and keeps earlier summaries as separate blocks; adjacent blocks of equal depth are merged when the chain outgrows its share of the context window. Surfaces a `⏳ compact?` cache-expiry badge on idle/error threads, propagates `reasoningLevel` to the continuation thread, and refuses `acp-devin` threads with an unknown model or reasoning before reading their history.
+Compresses cooled-off bb threads outside the provider session via AI Studio Gemini (configurable `model`, default `gemini-3.6-flash`, shared key rotation). When Gemini is unavailable, Codex and Claude Code threads are compacted by a small model of their own provider. Your own messages are copied word for word, never through the model. Each compaction summarizes only new history and keeps earlier summaries as separate blocks; adjacent blocks of equal depth are merged when the chain outgrows its share of the context window. Surfaces a `⏳ compact?` cache-expiry badge on idle/error threads, propagates `reasoningLevel` to the continuation thread, and refuses `acp-devin` threads with an unknown model or reasoning before reading their history.
 
 [Spec](docs/specs/external-compact.md),
 [plugin README](plugins/bb-plugin-external-compact/README.md).

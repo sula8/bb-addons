@@ -3,6 +3,7 @@
  * которую ещё предстоит сжать (спека docs/specs/external-compact.md, «Поток»).
  */
 import { parseContinuationMessage, type SummaryBlock } from "./chain.js";
+import { NO_OWNER_MESSAGES, type OwnerList, type OwnerMessage } from "./owner.js";
 import { elideMiddle } from "./tokens.js";
 
 /** Типы событий, из которых собирается история. */
@@ -24,7 +25,9 @@ export interface HistoryEvent {
 export interface ThreadHistory {
   /** Сводки прежних сжатий, от старых к новым. */
   blocks: SummaryBlock[];
-  /** Записи новой части истории по порядку. */
+  /** Сообщения владельца: из прежних сжатий и новые. */
+  owner: OwnerList;
+  /** Записи новой части истории по порядку, включая новые сообщения владельца. */
   entries: string[];
 }
 
@@ -49,10 +52,18 @@ function contentText(content: unknown): string {
     .trim();
 }
 
+const isOwner = (data: Fields): boolean => data.initiator !== "agent" && data.initiator !== "system";
+
 function requestTitle(data: Fields): string {
-  if (data.initiator === "agent") return `Сообщение от агента ${str(data.senderThreadId)}`.trim();
+  if (isOwner(data)) return "Пользователь";
   if (data.initiator === "system") return "Системное сообщение";
-  return "Пользователь";
+  return `Сообщение от агента ${str(data.senderThreadId)}`.trim();
+}
+
+/** Текст запроса; пусто, если это команда сжатия. */
+function requestText(data: Fields): string {
+  const text = contentText(data.input);
+  return text === "/compact" ? "" : text;
 }
 
 function renderItem(item: Fields): string | null {
@@ -96,8 +107,8 @@ function renderItem(item: Fields): string | null {
 function renderEvent(event: HistoryEvent): string | null {
   const data = fields(event.data);
   if (event.type === "client/turn/requested") {
-    const text = contentText(data.input);
-    return text === "" || text === "/compact" ? null : section(requestTitle(data), text);
+    const text = requestText(data);
+    return text === "" ? null : section(requestTitle(data), text);
   }
   if (event.type === "turn/completed") {
     if (data.status === "completed") return null;
@@ -111,11 +122,13 @@ function renderEvent(event: HistoryEvent): string | null {
   return null;
 }
 
-export function readHistory(events: readonly HistoryEvent[]): ThreadHistory {
+export function readHistory(events: readonly HistoryEvent[], threadId: string): ThreadHistory {
   // После очистки контекста агент не видит ни прежних сообщений, ни сводок.
   const cleared = events.map((e) => e.type).lastIndexOf("thread/context/cleared");
   let active = events.slice(cleared + 1);
   let blocks: SummaryBlock[] = [];
+  let earlier: OwnerList = NO_OWNER_MESSAGES;
+  const said: OwnerMessage[] = [];
   const entries: string[] = [];
   if (cleared === -1) {
     const first = active.findIndex((e) => e.type === "client/turn/requested");
@@ -123,13 +136,22 @@ export function readHistory(events: readonly HistoryEvent[]): ThreadHistory {
       first === -1 ? null : parseContinuationMessage(contentText(fields(active[first].data).input));
     if (chain !== null) {
       blocks = chain.blocks;
-      if (chain.rest !== "") entries.push(section("Пользователь", chain.rest));
+      earlier = chain.owner;
+      if (chain.rest !== "") {
+        entries.push(section("Пользователь", chain.rest));
+        said.push({ thread: threadId, text: chain.rest });
+      }
       active = active.slice(first + 1);
     }
   }
   for (const event of active) {
     const entry = renderEvent(event);
-    if (entry !== null) entries.push(entry);
+    if (entry === null) continue;
+    entries.push(entry);
+    const data = fields(event.data);
+    if (event.type === "client/turn/requested" && isOwner(data)) {
+      said.push({ thread: threadId, text: requestText(data) });
+    }
   }
-  return { blocks, entries };
+  return { blocks, owner: { ...earlier, messages: [...earlier.messages, ...said] }, entries };
 }

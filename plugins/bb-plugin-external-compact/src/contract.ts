@@ -14,20 +14,27 @@ export const compactThreadOutputSchema = z
   .object({
     ok: z.boolean(),
     newThreadId: z.string().optional(),
+    /** Кто сделал сводки: название сервиса и модель. */
+    summarizers: z.array(z.string()).optional(),
     error: z.string().optional(),
   })
   .strict();
 
-export const statusInputSchema = z.object({}).strict();
+/** С `threadId` ответ учитывает запасную модель этого треда. */
+export const statusInputSchema = z.object({ threadId: z.string().min(1).optional() }).strict();
 
 export const statusOutputSchema = z
   .object({
-    /** Готовность к сжатию: настроен хотя бы один ключ Gemini. */
+    /** Готовность к сжатию: есть ключ Gemini или запасная модель треда. */
     ready: z.boolean(),
     /** Сколько ключей доступно в общем списке (никогда сами ключи). */
     geminiKeys: z.number().int().nonnegative(),
     /** Модель-суммаризатор. */
     model: z.string(),
+    /** Разрешено ли сжимать провайдером треда, когда Gemini недоступна. */
+    fallbackEnabled: z.boolean(),
+    /** Запасная модель треда; null — её нет или тред не указан. */
+    fallback: z.string().nullable(),
     autoArchiveSource: z.boolean(),
     /** Пояснение состояния (например, что ключ не настроен). */
     note: z.string().optional(),

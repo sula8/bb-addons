@@ -8,15 +8,27 @@ import {
   continuationTargetFrom,
   foldHistory,
   MAX_ENTRY_TOKENS,
-  MAX_HISTORY_TOKENS,
-  MAX_REFERENCE_TOKENS,
-  MAX_REQUEST_TOKENS,
+  MAX_REQUESTS,
+  REFERENCE_SHARE_PERCENT,
   type CompactThreadDeps,
 } from "../src/external-compact.js";
 import type { HistoryEvent } from "../src/history.js";
+import { SummarizerQueue, type Summarize } from "../src/summarizer.js";
 import { estimateTokens } from "../src/tokens.js";
 
 const SILENT_LOG = { info: () => {}, warn: () => {} };
+const LIMIT = 800_000;
+const REFERENCE_LIMIT = (LIMIT * REFERENCE_SHARE_PERCENT) / 100;
+
+const model = (name: string, summarize: Summarize, maxRequestTokens = LIMIT) => ({
+  name,
+  maxRequestTokens,
+  summarize,
+});
+const queueOf = (summarize: Summarize) => new SummarizerQueue([model("A", summarize)], SILENT_LOG);
+const unavailable: Summarize = async () => {
+  throw new ExternalCompactError("rate_limited", "квота");
+};
 
 const userMessage = (text: string): HistoryEvent => ({
   type: "client/turn/requested",
@@ -29,7 +41,6 @@ const agentMessage = (text: string): HistoryEvent => ({
 
 function makeDeps(overrides: Partial<CompactThreadDeps> = {}): CompactThreadDeps {
   return {
-    hasKeys: async () => true,
     getAutoArchive: async () => false,
     getThread: async () => ({
       projectId: "proj_test",
@@ -41,7 +52,7 @@ function makeDeps(overrides: Partial<CompactThreadDeps> = {}): CompactThreadDeps
     }),
     getContextWindow: async () => 200_000,
     listEvents: async () => [userMessage("задача"), agentMessage("готово")],
-    summarize: async () => "summary text",
+    getSummarizers: async () => [model("A", async () => "summary text")],
     spawnContinuation: async () => "thr_new0000001",
     archiveSource: async () => {},
     log: SILENT_LOG,
@@ -64,7 +75,7 @@ describe("foldHistory", () => {
 
   it("добавляет блок глубины 0, прежние не меняет и даёт только для справки", async () => {
     const summarize = vi.fn(async (_prompt: string) => "НОВАЯ");
-    const out = await foldHistory({ blocks: [old], entries: ["запись 1", "запись 2"] }, "thr_1", summarize);
+    const out = await foldHistory({ blocks: [old], entries: ["запись 1", "запись 2"] }, "thr_1", queueOf(summarize));
     expect(out).toEqual([old, { depth: 0, threads: ["thr_1"], text: "НОВАЯ" }]);
     expect(summarize).toHaveBeenCalledTimes(1);
     const prompt = summarize.mock.calls[0][0];
@@ -83,12 +94,12 @@ describe("foldHistory", () => {
   it("большая история: каждый запрос в пределах, ничего не потеряно, сводки не пересказываются", async () => {
     const entries = Array.from({ length: 23 }, (_, i) => `<${i}>` + "я".repeat(MAX_ENTRY_TOKENS - 50));
     const prompts: string[] = [];
-    const out = await foldHistory({ blocks: [], entries }, "thr_1", async (p) => {
+    const out = await foldHistory({ blocks: [], entries }, "thr_1", queueOf(async (p) => {
       prompts.push(p);
       return `S${prompts.length}`;
-    });
+    }));
     expect(prompts.length).toBeGreaterThan(2);
-    for (const p of prompts) expect(estimateTokens(p)).toBeLessThanOrEqual(MAX_REQUEST_TOKENS + 100);
+    for (const p of prompts) expect(estimateTokens(p)).toBeLessThanOrEqual(LIMIT);
     for (let i = 0; i < entries.length; i++) {
       expect(prompts.filter((p) => p.includes(`<${i}>`))).toHaveLength(1);
     }
@@ -97,12 +108,12 @@ describe("foldHistory", () => {
   });
 
   it("запись больше запроса делится без потерь", async () => {
-    const giant = "§".repeat(MAX_REQUEST_TOKENS + 5_000);
+    const giant = "§".repeat(LIMIT + 5_000);
     let seen = 0;
-    await foldHistory({ blocks: [], entries: [giant] }, "thr_1", async (p) => {
+    await foldHistory({ blocks: [], entries: [giant] }, "thr_1", queueOf(async (p) => {
       seen += p.split("§").length - 1;
       return "S";
-    });
+    }));
     expect(seen).toBe(giant.length);
   });
 
@@ -110,25 +121,99 @@ describe("foldHistory", () => {
     const big = (name: string): SummaryBlock => ({
       depth: 0,
       threads: ["t"],
-      text: name + "ю".repeat(MAX_REFERENCE_TOKENS * 0.6),
+      text: name + "ю".repeat(REFERENCE_LIMIT * 0.6),
     });
     let prompt = "";
-    await foldHistory({ blocks: [big("ПЕРВАЯ"), big("ВТОРАЯ")], entries: ["e"] }, "thr_1", async (p) => {
+    await foldHistory({ blocks: [big("ПЕРВАЯ"), big("ВТОРАЯ")], entries: ["e"] }, "thr_1", queueOf(async (p) => {
       prompt = p;
       return "S";
-    });
+    }));
     expect(prompt).toContain("ВТОРАЯ");
     expect(prompt).not.toContain("ПЕРВАЯ");
   });
 
   it("сверх предела → too_large без единого запроса", async () => {
     const summarize = vi.fn(async () => "S");
-    const entry = "a".repeat(3 * MAX_REQUEST_TOKENS);
-    const entries = Array.from({ length: MAX_HISTORY_TOKENS / MAX_REQUEST_TOKENS + 1 }, () => entry);
-    await expect(foldHistory({ blocks: [], entries }, "t", summarize)).rejects.toMatchObject({
+    const entry = "a".repeat(3 * LIMIT);
+    const entries = Array.from({ length: MAX_REQUESTS + 1 }, () => entry);
+    await expect(foldHistory({ blocks: [], entries }, "t", queueOf(summarize))).rejects.toMatchObject({
       code: "too_large",
     });
     expect(summarize).not.toHaveBeenCalled();
+  });
+
+  it("смена модели на меньшую: остаток делится заново, ничего не потеряно и не повторено", async () => {
+    const small = 300_000;
+    const entries = Array.from({ length: 15 }, (_, i) => `<${i}>` + "я".repeat(MAX_ENTRY_TOKENS - 50));
+    const first: string[] = [];
+    const second: string[] = [];
+    const queue = new SummarizerQueue(
+      [
+        model("A", async (p, signal) => {
+          if (first.length === 1) return unavailable(p, signal);
+          first.push(p);
+          return "A1";
+        }),
+        model("B", async (p) => `B${second.push(p)}`, small),
+      ],
+      SILENT_LOG,
+    );
+    const out = await foldHistory({ blocks: [], entries }, "thr_1", queue);
+    expect(second.length).toBeGreaterThan(1);
+    for (const p of second) expect(estimateTokens(p)).toBeLessThanOrEqual(small);
+    for (let i = 0; i < entries.length; i++) {
+      expect([...first, ...second].filter((p) => p.includes(`<${i}>`))).toHaveLength(1);
+    }
+    expect(out.map((b) => b.text)).toEqual(["A1", ...second.map((_, i) => `B${i + 1}`)]);
+    expect(queue.used).toEqual(["A", "B"]);
+  });
+
+  it("остаток велик для запасной модели → too_large без запросов к ней", async () => {
+    const small = vi.fn(async () => "S");
+    const entries = Array.from({ length: 40 }, () => "я".repeat(MAX_ENTRY_TOKENS));
+    const queue = new SummarizerQueue([model("A", unavailable), model("B", small, 110_000)], SILENT_LOG);
+    await expect(foldHistory({ blocks: [], entries }, "t", queue)).rejects.toMatchObject({ code: "too_large" });
+    expect(small).not.toHaveBeenCalled();
+  });
+
+  it("мелкие записи: разделители не выводят запрос за предел", async () => {
+    let calls = 0;
+    const queue = new SummarizerQueue(
+      [model("A", async () => `S${++calls}`, 20_000)],
+      SILENT_LOG,
+    );
+    await foldHistory({ blocks: [], entries: Array.from({ length: 30_000 }, () => "abc") }, "t", queue);
+    expect(calls).toBeGreaterThan(1);
+  });
+});
+
+describe("SummarizerQueue", () => {
+  it.each(["rate_limited", "no_keys"] as const)("%s → следующая модель, к первой не возвращается", async (code) => {
+    const first = vi.fn<Summarize>(async () => {
+      throw new ExternalCompactError(code, "x");
+    });
+    const queue = new SummarizerQueue([model("A", first), model("B", async () => "ответ B")], SILENT_LOG);
+    expect(await queue.summarize("p")).toBe("ответ B");
+    expect(await queue.summarize("p")).toBe("ответ B");
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(queue.used).toEqual(["B"]);
+  });
+
+  it.each(["truncated", "gemini_rejected", "invalid_response", "timed_out"] as const)(
+    "%s → ошибка, модель не меняется",
+    async (code) => {
+      const second = vi.fn<Summarize>(async () => "B");
+      const failing: Summarize = async () => {
+        throw new ExternalCompactError(code, "x");
+      };
+      const queue = new SummarizerQueue([model("A", failing), model("B", second)], SILENT_LOG);
+      await expect(queue.summarize("p")).rejects.toMatchObject({ code });
+      expect(second).not.toHaveBeenCalled();
+    },
+  );
+
+  it("без запасной модели → исходная ошибка", async () => {
+    await expect(queueOf(unavailable).summarize("p")).rejects.toMatchObject({ code: "rate_limited" });
   });
 });
 
@@ -136,7 +221,7 @@ describe("compactThread", () => {
   it("история → сводка → новый тред с цепочкой", async () => {
     const spawn = vi.fn<CompactThreadDeps["spawnContinuation"]>(async () => "thr_new000001");
     const res = await compactThread(makeDeps({ spawnContinuation: spawn }), { threadId: "thr_src000001" });
-    expect(res).toEqual({ ok: true, newThreadId: "thr_new000001" });
+    expect(res).toEqual({ ok: true, newThreadId: "thr_new000001", summarizers: ["A"] });
     const [target, prompt] = spawn.mock.calls[0];
     expect(target).toMatchObject({ environmentId: "env_test", title: "[compact] source thread" });
     expect(prompt).toContain("@thread:thr_src000001");
@@ -153,10 +238,12 @@ describe("compactThread", () => {
       const res = await compactThread(
         makeDeps({
           listEvents: async () => [first, agentMessage(`работа-${round};`)],
-          summarize: async (p) => {
-            prompts.push(p);
-            return `сводка-${round};`;
-          },
+          getSummarizers: async () => [
+            model("A", async (p) => {
+              prompts.push(p);
+              return `сводка-${round};`;
+            }),
+          ],
           spawnContinuation: async (_t, prompt) => {
             message = prompt;
             return `thr_${round + 1}`;
@@ -176,6 +263,36 @@ describe("compactThread", () => {
     }
   });
 
+  it("модель выбросила инструкцию → слова владельца всё равно дошли дословно, и через десять сжатий", async () => {
+    const order = "Отправляй пользователям <инструкцию> №7:\n1) шаг «А»\n2) шаг Б";
+    let first = userMessage(order);
+    let message = "";
+    for (let round = 1; round <= 10; round++) {
+      const res = await compactThread(
+        makeDeps({
+          // Окно мало, чтобы сводки сливались.
+          getContextWindow: async () => 6_000,
+          listEvents: async () => [first, agentMessage("ок"), userMessage(`уточнение ${round}`)],
+          getSummarizers: async () => [model("A", async () => "сводка без инструкции ".repeat(20))],
+          spawnContinuation: async (_t, prompt) => {
+            message = prompt;
+            return "thr_n";
+          },
+        }),
+        { threadId: `thr_${round}` },
+      );
+      expect(res.ok).toBe(true);
+      first = userMessage(message);
+    }
+    const parsed = parseContinuationMessage(message);
+    expect(parsed?.blocks.some((b) => b.depth > 0)).toBe(true);
+    expect(parsed?.owner.messages.map((m) => m.text)).toEqual([
+      order,
+      ...Array.from({ length: 10 }, (_, i) => `уточнение ${i + 1}`),
+    ]);
+    expect(message).toContain(order);
+  });
+
   it("цепочка сливается по окну модели треда", async () => {
     const blocks = Array.from({ length: 5 }, (_, i) => ({
       depth: 0,
@@ -188,7 +305,7 @@ describe("compactThread", () => {
         makeDeps({
           getContextWindow: async () => contextWindow,
           listEvents: async () => [userMessage(buildContinuationMessage(blocks, "thr_4")), agentMessage("ещё")],
-          summarize: async () => "коротко",
+          getSummarizers: async () => [model("A", async () => "коротко")],
           spawnContinuation: async (_t, prompt) => {
             message = prompt;
             return "thr_n";
@@ -215,7 +332,6 @@ describe("compactThread", () => {
   });
 
   it.each<[string, Partial<CompactThreadDeps>]>([
-    ["no_keys", { hasKeys: async () => false }],
     ["thread_not_found", { getThread: async () => null }],
     ["nothing_to_compact", { listEvents: async () => [] }],
     [
@@ -234,10 +350,10 @@ describe("compactThread", () => {
         },
       },
     ],
-  ])("%s → отказ без запроса к Gemini и нового треда", async (code, overrides) => {
+  ])("%s → отказ без запроса к модели и нового треда", async (code, overrides) => {
     const summarize = vi.fn(async () => "S");
     const spawnContinuation = vi.fn(async () => "thr_n");
-    const res = await compactThread(makeDeps({ summarize, spawnContinuation, ...overrides }), {
+    const res = await compactThread(makeDeps({ getSummarizers: async () => [model("A", summarize)], spawnContinuation, ...overrides }), {
       threadId: "thr_1",
     });
     expect(res.ok).toBe(false);
@@ -251,9 +367,11 @@ describe("compactThread", () => {
     const res = await compactThread(
       makeDeps({
         spawnContinuation,
-        summarize: async () => {
-          throw new ExternalCompactError("truncated", "оборвано");
-        },
+        getSummarizers: async () => [
+          model("A", async () => {
+            throw new ExternalCompactError("truncated", "оборвано");
+          }),
+        ],
       }),
       { threadId: "thr_1" },
     );
@@ -292,10 +410,12 @@ describe("продолжение переносит провайдера, мод
         calls.push("listEvents");
         return [userMessage("задача")];
       },
-      summarize: async () => {
-        calls.push("summarize");
-        return "S";
-      },
+      getSummarizers: async () => [
+        model("A", async () => {
+          calls.push("summarize");
+          return "S";
+        }),
+      ],
       spawnContinuation: async (target, prompt) => {
         calls.push("spawn");
         spawned.push(continuationSpawnArgs(target, prompt));

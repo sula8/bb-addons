@@ -11,6 +11,8 @@ export const SUMMARIZE_TIMEOUT_MS = 180_000;
 /** Паузы перед повторами при 503, на все ключи вместе: перегружена модель, а не ключ. */
 export const OVERLOAD_PAUSES_MS: readonly number[] = [5_000, 20_000];
 
+export const NO_KEYS_MESSAGE = "Нет доступных ключей Gemini. Проверьте Voice STT → Ключи API.";
+
 /**
  * 429 — квота, 403 — ключ без доступа, 5xx — временный сбой: следующий ключ
  * может ответить. 503 (модель перегружена) от ключа не зависит, 404 (модель
@@ -87,7 +89,7 @@ export async function summarizeWithGemini(
     if (opts.signal?.aborted) throw new ExternalCompactError("timed_out", "истёк срок запроса к Gemini");
   };
   const pauses = [...(opts.overloadPausesMs ?? OVERLOAD_PAUSES_MS)];
-  let lastError = new ExternalCompactError("no_keys", "Нет доступных ключей Gemini");
+  let lastError = new ExternalCompactError("no_keys", NO_KEYS_MESSAGE);
   for (const key of keys) {
     let res: Response | null = null;
     let body = "";

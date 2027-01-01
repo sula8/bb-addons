@@ -4,10 +4,11 @@ import {
   mergeChain,
   parseContinuationMessage,
   planMerge,
-  type Summarize,
   type SummaryBlock,
 } from "../src/chain.js";
 import { ExternalCompactError } from "../src/errors.js";
+import { NO_OWNER_MESSAGES } from "../src/owner.js";
+import type { Summarize } from "../src/summarizer.js";
 
 const LOG = { info: () => {}, warn: () => {} };
 /** Блок примерно на size токенов. */
@@ -26,7 +27,11 @@ describe("сообщение продолжения", () => {
       { depth: 3, threads: ["thr_a", "thr_b"], text: "# Заголовок\n\nтекст «кавычки» <b> & $1" },
       { depth: 0, threads: ["thr_c"], text: "последняя" },
     ];
-    expect(parseContinuationMessage(buildContinuationMessage(blocks, "thr_c"))).toEqual({ blocks, rest: "" });
+    expect(parseContinuationMessage(buildContinuationMessage(blocks, "thr_c"))).toEqual({
+      blocks,
+      owner: NO_OWNER_MESSAGES,
+      rest: "",
+    });
   });
 
   it("тег внутри сводки не ломает разбор", () => {
@@ -212,6 +217,22 @@ describe("mergeChain", () => {
       summarize: async (prompt) => valuesIn(prompt).slice(0, 16).join("\n"),
     });
     expect(out).toHaveLength(3);
+  });
+
+  it("группа не помещается в запрос → сливается меньшая", async () => {
+    const chain = Array.from({ length: 10 }, (_, i) => block(0, `${i}`));
+    const sizes: number[] = [];
+    const out = await mergeChain(chain, {
+      contextWindow: SMALL,
+      log: LOG,
+      summarize: async (prompt) => {
+        sizes.push(prompt.split("<external-compact-block").length - 1);
+        if (sizes.length === 1) throw new ExternalCompactError("too_large", "велик");
+        return "коротко";
+      },
+    });
+    expect(sizes[1]).toBeLessThan(sizes[0]);
+    expect(out.length).toBeLessThan(chain.length);
   });
 
   it("сбой сети не повторяется и не портит цепочку", async () => {

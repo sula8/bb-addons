@@ -3,18 +3,19 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "External thread compaction: summarize a cooled-off bb thread with free Gemini (AI Studio) and continue in a fresh thread",
+  "description": "External thread compaction: summarize a cooled-off bb thread with free Gemini (AI Studio), or a small model of its own provider, and continue in a fresh thread",
   "engines": {
     "bb": ">=0.49",
     "bbPluginSdk": ">=0.6.104"
   },
   "bb": {
     "name": "External Compact",
-    "description": "Сжатие остывшего контекста треда через бесплатную Gemini (AI Studio): summary → новый тред, дорогая модель не читает старый контекст.",
+    "description": "Сжатие остывшего контекста треда через бесплатную Gemini (AI Studio) или малую модель провайдера треда: summary → новый тред, дорогая модель не читает старый контекст.",
     "branding": {
       "icon": "Shrink"
     },
     "server": "./server.ts",
+    "host": "./host.ts",
     "app": "./app.tsx"
   },
   "keywords": [

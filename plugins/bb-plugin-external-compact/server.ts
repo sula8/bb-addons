@@ -6,18 +6,25 @@ import {
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { contract, SUMMARIZER_MODEL, type StatusOutput } from "./src/contract.js";
-import { ExternalCompactError } from "./src/errors.js";
+import { errMessage, ExternalCompactError } from "./src/errors.js";
 import {
   compactThread,
   continuationSpawnArgs,
   continuationTargetFrom,
   type CompactThreadDeps,
+  type ContinuationTarget,
 } from "./src/external-compact.js";
-import { summarizeWithGemini } from "./src/gemini.js";
+import { NO_KEYS_MESSAGE, summarizeWithGemini } from "./src/gemini.js";
 import { HISTORY_EVENT_TYPES, type HistoryEvent } from "./src/history.js";
+import { FALLBACK_MODELS, hostContract, isFallbackProvider } from "./src/host-contract.js";
+import type { Summarizer } from "./src/summarizer.js";
 
 /** Больше событий за один запрос bb не отдаёт. */
 const EVENTS_PAGE = 100;
+/** Безопасный размер запроса при окне Gemini около 1M. */
+const GEMINI_REQUEST_TOKENS = 800_000;
+/** Больше срока самого CLI: об истёкшем сроке сообщит машина треда. */
+const HOST_CALL_TIMEOUT_MS = 330_000;
 
 export default async function plugin(bb: BbPluginApi) {
   const pool = poolFor(bb.server?.experimental_dataDir);
@@ -28,6 +35,14 @@ export default async function plugin(bb: BbPluginApi) {
       default: SUMMARIZER_MODEL,
       label: "Модель внешнего суммаризатора",
       description: "Модель для внешнего сжатия (по умолчанию gemini-3.6-flash)",
+    },
+    fallbackToThreadProvider: {
+      type: "boolean",
+      default: true,
+      label: "Запасная модель провайдера треда",
+      description:
+        `Если Gemini недоступна: треды Codex сжимает ${FALLBACK_MODELS.codex.model}, ` +
+        `треды Claude Code — ${FALLBACK_MODELS["claude-code"].model}. Запрос идёт через подключение из настроек этих CLI и расходует его лимиты`,
     },
     autoArchiveSource: {
       type: "boolean",
@@ -44,35 +59,73 @@ export default async function plugin(bb: BbPluginApi) {
   /** Ключи, у которых не исчерпана квота именно этой модели. */
   const getKeys = async (): Promise<string[]> => pool.keys("gemini", await getModel());
 
-  const collectStatus = async (): Promise<StatusOutput> => {
-    const keys = await getKeys();
-    const model = await getModel();
+  const host = bb.hosts.experimental_client({ contract: hostContract });
+  const getFallbackEnabled = async (): Promise<boolean> =>
+    (await settings.get()).fallbackToThreadProvider ?? true;
+
+  /** Провайдер самого треда, если он умеет сжимать и это разрешено. */
+  const getFallback = async (
+    thread: Pick<ContinuationTarget, "providerId" | "environmentId">,
+  ): Promise<Summarizer | null> => {
+    const { providerId, environmentId } = thread;
+    if (!isFallbackProvider(providerId) || environmentId === null) return null;
+    if (!(await getFallbackEnabled())) return null;
+    const { name, maxRequestTokens } = FALLBACK_MODELS[providerId];
     return {
-      ready: keys.length > 0,
+      name,
+      maxRequestTokens,
+      summarize: async (prompt, signal) => {
+        let result;
+        try {
+          const { hostId } = await bb.sdk.environments.get({ environmentId });
+          result = await host.call(
+            "summarize",
+            { providerId, prompt },
+            { hostId, signal, timeoutMs: HOST_CALL_TIMEOUT_MS },
+          );
+        } catch (e) {
+          if (signal?.aborted) throw new ExternalCompactError("timed_out", `истёк срок запроса: ${name}`);
+          throw new ExternalCompactError("cli_failed", `машина треда не ответила: ${errMessage(e)}`);
+        }
+        if (!result.ok) throw new ExternalCompactError(result.code, result.message);
+        return result.text;
+      },
+    };
+  };
+
+  const getThread = async (threadId: string): Promise<ContinuationTarget | null> => {
+    try {
+      const [thread, defaults] = await Promise.all([
+        bb.sdk.threads.get({ threadId }),
+        bb.sdk.threads.defaultExecutionOptions({ threadId }).catch(() => null),
+      ]);
+      // provider-devin §11.1: модель и reasoning исходного треда.
+      return continuationTargetFrom(thread, defaults);
+    } catch {
+      return null;
+    }
+  };
+
+  const collectStatus = async (threadId?: string): Promise<StatusOutput> => {
+    const keys = await getKeys();
+    const thread = threadId === undefined ? null : await getThread(threadId);
+    const fallback = thread === null ? null : await getFallback(thread);
+    return {
+      ready: keys.length > 0 || fallback !== null,
       geminiKeys: keys.length,
-      model,
+      model: await getModel(),
+      fallbackEnabled: await getFallbackEnabled(),
+      fallback: fallback?.name ?? null,
       autoArchiveSource: await getAutoArchive(),
       ...(keys.length === 0
-        ? { note: "Нет доступных ключей Gemini. Проверьте Voice STT → Ключи API." }
+        ? { note: NO_KEYS_MESSAGE }
         : {}),
     };
   };
 
   const deps: CompactThreadDeps = {
-    hasKeys: async () => (await getKeys()).length > 0,
     getAutoArchive,
-    getThread: async (threadId) => {
-      try {
-        const [thread, defaults] = await Promise.all([
-          bb.sdk.threads.get({ threadId }),
-          bb.sdk.threads.defaultExecutionOptions({ threadId }).catch(() => null),
-        ]);
-        // provider-devin §11.1: модель и reasoning исходного треда.
-        return continuationTargetFrom(thread, defaults);
-      } catch {
-        return null;
-      }
-    },
+    getThread,
     getContextWindow: async (threadId) => {
       const ctx = await bb.sdk.threads.context({ threadId }).catch(() => null);
       return ctx?.usage?.modelContextWindow || null;
@@ -94,15 +147,22 @@ export default async function plugin(bb: BbPluginApi) {
         afterSeq = String(rows[rows.length - 1].seq);
       }
     },
-    summarize: async (prompt, signal) => {
+    getSummarizers: async (thread) => {
       const model = await getModel();
-      return summarizeWithGemini(prompt, pool.keys("gemini", model), {
-        model,
-        signal,
-        // С моделью исчерпанная квота не отключает ключ для голосовых плагинов.
-        report: (key, status) =>
-          pool.record(key, status === 200 ? "ok" : classify(status), 0, undefined, model),
-      });
+      const fallback = await getFallback(thread);
+      const gemini: Summarizer = {
+        name: `Google AI Studio, ${model}`,
+        maxRequestTokens: GEMINI_REQUEST_TOKENS,
+        summarize: (prompt, signal) =>
+          summarizeWithGemini(prompt, pool.keys("gemini", model), {
+            model,
+            signal,
+            // С моделью исчерпанная квота не отключает ключ для голосовых плагинов.
+            report: (key, status) =>
+              pool.record(key, status === 200 ? "ok" : classify(status), 0, undefined, model),
+          }),
+      };
+      return fallback === null ? [gemini] : [gemini, fallback];
     },
     spawnContinuation: async (target, prompt) => {
       if (!target.projectId) {
@@ -124,17 +184,19 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(contract, {
     compactThread: async ({ threadId }) => runCompact(threadId),
-    status: async () => collectStatus(),
+    status: async ({ threadId }) => collectStatus(threadId),
   });
 
   bb.cli.register(
     defineCli({
       name: "external-compact",
       summary:
-        "Сжать тред бесплатной Gemini (AI Studio) и продолжить в новом треде",
+        "Сжать тред внешней моделью (Gemini, запасная — провайдер треда) и продолжить в новом",
       description:
         "Сжимает новую часть истории треда моделью из настройки model, добавляет сводку " +
         "к прежним и создаёт новый тред с цепочкой сводок в первом сообщении. " +
+        "Если Gemini недоступна, сжимает провайдер самого треда (Codex или Claude Code; " +
+        "настройка fallbackToThreadProvider, default on). " +
         "Исходный тред не удаляется " +
         "(архивация — настройкой autoArchiveSource, default off).",
       root: cliCommand({
@@ -160,7 +222,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
           return {
             exitCode: 0,
-            stdout: `Сжатие готово: новый тред @thread:${result.newThreadId}\n`,
+            stdout: `Сжатие готово: новый тред @thread:${result.newThreadId} (${result.summarizers?.join(", ")})\n`,
           };
         },
       }),
@@ -178,6 +240,7 @@ export default async function plugin(bb: BbPluginApi) {
             const lines = [
               `gemini keys: ${s.geminiKeys > 0 ? `${s.geminiKeys} key(s)` : "не настроены"}`,
               `model: ${s.model}`,
+              `fallbackToThreadProvider: ${s.fallbackEnabled ? "on" : "off"}`,
               `autoArchiveSource: ${s.autoArchiveSource ? "on" : "off"}`,
               `ready: ${s.ready ? "yes" : "no"}`,
             ];

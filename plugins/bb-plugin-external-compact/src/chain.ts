@@ -12,6 +12,8 @@
  */
 import { errMessage, ExternalCompactError } from "./errors.js";
 import { countLostLiterals } from "./literals.js";
+import { escapeTags, NO_OWNER_MESSAGES, OWNER_INTRO, renderOwner, type OwnerList, type OwnerMessage } from "./owner.js";
+import type { Log, Summarize } from "./summarizer.js";
 import { estimateTokens } from "./tokens.js";
 
 export interface SummaryBlock {
@@ -20,13 +22,6 @@ export interface SummaryBlock {
   /** Треды с полной историей, которую покрывает блок, от старых к новым. */
   threads: string[];
   text: string;
-}
-
-/** Возвращает ответ суммаризатора на готовый промпт. */
-export type Summarize = (prompt: string, signal?: AbortSignal) => Promise<string>;
-export interface Log {
-  info(msg: string): void;
-  warn(msg: string): void;
 }
 
 /** Доля окна модели треда, выше которой цепочка сливается. */
@@ -49,10 +44,9 @@ export const MERGE_TIMEOUT_MS = 180_000;
 export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 const TAG = "external-compact-block";
-const BLOCK_PATTERN = new RegExp(
-  `^<${TAG} depth="(\\d{1,2})" threads="([\\w,-]+)">\\n([\\s\\S]*?)\\n</${TAG}>$`,
-  "gm",
-);
+/** Блок сводки, сообщение владельца или отметка о пропущенных сообщениях. */
+const PART_PATTERN =
+  /^<external-compact-(block|owner|skipped) (?:(?:depth|count)="(\d+)" )?threads="([\w,-]+)">\n([\s\S]*?)\n<\/external-compact-\1>$/gm;
 
 /** Вступление сообщения продолжения: всё, что стоит перед первым блоком. */
 const continuationHeader = (sourceThreadId: string): string =>
@@ -67,9 +61,7 @@ const continuationHeader = (sourceThreadId: string): string =>
   ].join("\n");
 
 export function renderBlock(block: SummaryBlock): string {
-  // Тег внутри сводки не должен закрыть блок раньше времени.
-  const text = block.text.replaceAll(`<${TAG}`, `&lt;${TAG}`).replaceAll(`</${TAG}`, `&lt;/${TAG}`);
-  return `<${TAG} depth="${block.depth}" threads="${block.threads.join(",")}">\n${text}\n</${TAG}>`;
+  return `<${TAG} depth="${block.depth}" threads="${block.threads.join(",")}">\n${escapeTags(block.text)}\n</${TAG}>`;
 }
 
 export const renderChain = (blocks: readonly SummaryBlock[]): string =>
@@ -83,32 +75,44 @@ export const sizeOf = (blocks: readonly SummaryBlock[]): number =>
 export function buildContinuationMessage(
   blocks: readonly SummaryBlock[],
   sourceThreadId: string,
+  owner: OwnerList = NO_OWNER_MESSAGES,
 ): string {
-  return continuationHeader(sourceThreadId) + renderChain(blocks);
+  return continuationHeader(sourceThreadId) + renderOwner(owner) + renderChain(blocks);
 }
 
 /**
- * Цепочка из первого сообщения треда. `rest` — весь текст вне блоков: человек
- * мог отредактировать сообщение. null — вступление не наше или блоков нет,
+ * Цепочка и сообщения владельца из первого сообщения треда. `rest` — весь текст
+ * вне тегов: человек мог отредактировать сообщение. null — вступление не наше или блоков нет,
  * тогда сообщение целиком считается обычной историей.
  */
 export function parseContinuationMessage(
   message: string,
-): { blocks: SummaryBlock[]; rest: string } | null {
+): { blocks: SummaryBlock[]; owner: OwnerList; rest: string } | null {
   const source = /@thread:([\w-]+)\./.exec(message)?.[1];
   if (source === undefined || !message.startsWith(continuationHeader(source))) return null;
   const blocks: SummaryBlock[] = [];
+  const messages: OwnerMessage[] = [];
+  let skipped = 0;
+  let skippedThreads: string[] = [];
   const outside: string[] = [];
   let end = continuationHeader(source).length;
-  for (const match of message.matchAll(BLOCK_PATTERN)) {
+  if (message.startsWith(OWNER_INTRO, end)) end += OWNER_INTRO.length;
+  for (const match of message.matchAll(PART_PATTERN)) {
+    const [whole, kind, number, ids, text] = match;
+    const threads = ids.split(",");
     outside.push(message.slice(end, match.index));
-    blocks.push({ depth: Number(match[1]), threads: match[2].split(","), text: match[3] });
-    end = match.index + match[0].length;
+    if (kind === "block") blocks.push({ depth: Number(number ?? 0), threads, text });
+    else if (kind === "owner") messages.push({ thread: threads[0], text });
+    else {
+      skipped = Number(number ?? 0);
+      skippedThreads = threads;
+    }
+    end = match.index + whole.length;
   }
   if (blocks.length === 0) return null;
   outside.push(message.slice(end));
   const rest = outside.map((s) => s.trim()).filter((s) => s !== "");
-  return { blocks, rest: rest.join("\n\n") };
+  return { blocks, owner: { messages, skipped, skippedThreads }, rest: rest.join("\n\n") };
 }
 
 export interface MergePlan {
@@ -223,11 +227,12 @@ export async function mergeChain(
         continue;
       }
     } catch (e) {
-      if (!(e instanceof ExternalCompactError) || e.code !== "truncated") {
+      const code = e instanceof ExternalCompactError ? e.code : null;
+      if (code !== "truncated" && code !== "too_large") {
         opts.log.warn(`external-compact: слияние сводок остановлено, цепочка сохранена: ${errMessage(e)}`);
         return chain;
       }
-      reason = "оборвано по лимиту вывода";
+      reason = code === "truncated" ? "оборвано по лимиту вывода" : "не помещается в запрос";
     }
     failures++;
     opts.log.warn(

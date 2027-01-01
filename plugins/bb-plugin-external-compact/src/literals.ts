@@ -27,6 +27,14 @@ export function exactLiterals(text: string): Set<string> {
   return found;
 }
 
+/** Составное имя, разнесённое по столбцам таблицы: «db.timeout_ms» → «| db | timeout_ms |». */
+function splitAcrossRow(literal: string, rows: readonly string[]): boolean {
+  const parts = literal.split(".");
+  // Короткие части — дроби, версии и расширения файлов: они совпали бы случайно.
+  if (parts.length < 2 || parts.some((part) => part.length < MIN_LENGTH)) return false;
+  return rows.some((row) => parts.every((part) => row.includes(part)));
+}
+
 /** Сколько точных значений из `source`, кроме `ignored`, не встречается в `result`. */
 export function countLostLiterals(
   source: string,
@@ -35,7 +43,10 @@ export function countLostLiterals(
 ): { lost: number; total: number } {
   const literals = exactLiterals(source);
   for (const literal of ignored) literals.delete(literal);
+  const rows = result.split("\n").filter((line) => line.trimStart().startsWith("|"));
   let lost = 0;
-  for (const literal of literals) if (!result.includes(literal)) lost++;
+  for (const literal of literals) {
+    if (!result.includes(literal) && !splitAcrossRow(literal, rows)) lost++;
+  }
   return { lost, total: literals.size };
 }

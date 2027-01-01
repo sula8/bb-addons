@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "jsx": "react-jsx"
   },
-  "include": ["server.ts", "app.tsx", "src/**/*", "tests/**/*"]
+  "include": ["server.ts", "host.ts", "app.tsx", "src/**/*", "tests/**/*"]
 }

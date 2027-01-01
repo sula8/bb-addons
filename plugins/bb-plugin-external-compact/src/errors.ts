@@ -8,6 +8,7 @@ export type CompactErrorCode =
   | "gemini_rejected"
   | "invalid_response"
   | "truncated"
+  | "cli_failed"
   | "timed_out"
   | "spawn_failed"
   | "internal";

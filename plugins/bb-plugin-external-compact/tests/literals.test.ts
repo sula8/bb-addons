@@ -33,6 +33,15 @@ describe("countLostLiterals", () => {
       total: 3,
     });
   });
+  it("имя, разнесённое по столбцам одной строки таблицы, — не потеря", () => {
+    const source = "db-017.timeout_ms = 51877; db-018.retries = 48213";
+    const table = "| db-017 | `timeout_ms` = `51877` |\n| db-018 | `retries` = `48213` |";
+    expect(countLostLiterals(source, table)).toEqual({ lost: 0, total: 4 });
+    // Части в разных строках и вне таблицы ни о чём не говорят.
+    expect(countLostLiterals("db-017.retries", table).lost).toBe(1);
+    expect(countLostLiterals("db-017.timeout_ms", "db-017 и timeout_ms").lost).toBe(1);
+    expect(countLostLiterals("3.1415", "| 1415 | 3 |").lost).toBe(1);
+  });
   it("ID тредов самого блока потерей не считаются", () => {
     expect(countLostLiterals("из сводки thr_az2m7: 51877", "51877", ["thr_az2m7"])).toEqual({ lost: 0, total: 1 });
   });
