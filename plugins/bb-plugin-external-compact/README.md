@@ -1,13 +1,13 @@
 # External Compact
 
-Compress a cooled-off bb thread **outside** the provider session: the serialized
-history is summarized by a free `gemini-3.6-flash` via AI Studio, and the
-conversation continues in a new thread — the expensive model never re-reads the
-old context. Spec: [docs/specs/external-compact.md](../../docs/specs/external-compact.md).
+Compress a cooled-off bb thread **outside** the provider session: Gemini
+summarizes the history via AI Studio, and the conversation continues in a new
+thread, so the expensive model never re-reads the old context. Repeated
+compactions keep earlier summaries instead of retelling them. Spec: [docs/specs/external-compact.md](../../docs/specs/external-compact.md).
 
 ```bash
 bb external-compact <thread-id>   # compact a thread, continue in a new one
-bb external-compact status        # key configured? readiness?
+bb external-compact status        # keys, model, readiness
 ```
 
 ## Settings
@@ -20,21 +20,29 @@ bb external-compact status        # key configured? readiness?
 
 ## How it works
 
-1. `bb handoff export <thread-id>` writes the serialized history.
-2. Size gate on `usedTokens`: up to ~800k → a single request. Larger histories
-   go through hierarchical chunking: `bb handoff export --up-to-seq <N>` prefix
-   slices at agent-message boundaries → per-chunk summaries → merged summary
-   (extra reduce rounds if the merge itself overflows). What still doesn't fit
-   is refused explicitly (`too_large`), never silently truncated.
-3. REST `generateContent` call on the configured `model` (default
-   `gemini-3.6-flash`); on invalid keys, 401/429/403/5xx the next key is tried, on 400/404 the
-   request is not retried.
-4. A new thread spawns in the same project and environment, inheriting the
-   source thread's provider, model, and `reasoningLevel`; its first message is
-   the summary plus a link to the source thread. For `acp-devin`, if the source
-   thread's model or `reasoningLevel` cannot be determined, compaction refuses
-   immediately (`spawn_failed`) before exporting history or calling Gemini
-   (PLUG-438).
+1. The plugin reads the thread's event log through the bb SDK: messages, plans,
+   commands, file changes, tool calls and failed turns. Messages are kept whole;
+   tool fields over 4,000 characters are shortened in the middle with a visible
+   marker. After a context clear, only later events count.
+2. Only history added since the last external compaction is summarized. Each
+   request holds up to ~800k estimated tokens and produces one summary block, so
+   a longer history produces several. Over ~25.6M tokens the plugin refuses with
+   `too_large` before the first request.
+3. New blocks go to the end of the summary chain. Earlier blocks are sent for
+   reference only and stay as they were.
+4. When the chain exceeds 33% of the thread model's context window, adjacent
+   blocks of equal depth are merged, oldest group first. The first and last
+   blocks are never merged. A merge is kept only if it is shorter. All merges
+   share a three-minute limit, and a failed merge leaves the chain as it was.
+5. A new thread spawns in the same project and environment with the source
+   thread's provider, model and `reasoningLevel`. Its first message holds the
+   chain and links to the source threads; the next compaction reads the chain
+   from there. For `acp-devin` with an unknown model or `reasoningLevel`, the
+   plugin refuses (`spawn_failed`) before reading history or calling Gemini.
+
+On an invalid key, 401, 403, 429, 5xx or a network failure the next key is tried;
+other 400s and 404 are not retried. A summary cut off by the output limit is an
+error (`truncated`), never a result.
 
 Keys only ever travel in the `x-goog-api-key` request header — never in logs,
 errors, or RPC output.

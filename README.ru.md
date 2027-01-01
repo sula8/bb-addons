@@ -200,7 +200,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 
 ### `external-compact`
 
-Внешнее сжатие остывших тредов через AI Studio Gemini (настраиваемая `model`, по умолчанию `gemini-3.6-flash`, ротация общих ключей Gemini, иерархическая нарезка историй >800k токенов, явный отказ `too_large` без молчаливой обрезки). Показывает бейдж `⏳ compact?` при истёкшем кэше, переносит `reasoningLevel` в новый тред и отклоняет запуск до экспорта на `acp-devin` без известных модели или reasoning.
+Внешнее сжатие остывших тредов через AI Studio Gemini (настраиваемая `model`, по умолчанию `gemini-3.6-flash`, ротация общих ключей Gemini). Каждое сжатие пересказывает только новую часть истории, прежние сводки остаются отдельными блоками; соседние блоки одной глубины сливаются, когда цепочка перерастает свою долю окна. Показывает бейдж `⏳ compact?` при истёкшем кэше, переносит `reasoningLevel` в новый тред и отклоняет `acp-devin` без известных модели или reasoning до чтения истории.
 
 Подробности: [спека](docs/specs/external-compact.md), [plugins/bb-plugin-external-compact/README.md](plugins/bb-plugin-external-compact/README.md).
 

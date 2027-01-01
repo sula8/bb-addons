@@ -1,0 +1,135 @@
+/**
+ * Запрос к AI Studio. Ключ уходит только в заголовок x-goog-api-key и не
+ * попадает в логи, ошибки и RPC-ответы.
+ */
+import { SUMMARIZER_MODEL } from "./contract.js";
+import { ExternalCompactError, type CompactErrorCode } from "./errors.js";
+
+export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+export const SUMMARIZE_TIMEOUT_MS = 180_000;
+
+/**
+ * 429 — квота, 403 — ключ без доступа, 5xx — временный сбой: следующий ключ
+ * может ответить. 404 (модель снята) и 400 (запрос не принят) не повторяются.
+ */
+export interface GeminiHttpErrorInfo {
+  code: CompactErrorCode;
+  /** Пробовать ли следующий ключ из пула. */
+  tryNextKey: boolean;
+}
+export function mapGeminiHttpError(status: number): GeminiHttpErrorInfo {
+  if (status === 429 || status === 403 || status >= 500) return { code: "rate_limited", tryNextKey: true };
+  return { code: "gemini_rejected", tryNextKey: false };
+}
+
+interface GeminiGenerateResponse {
+  candidates?: {
+    finishReason?: string;
+    content?: { parts?: { text?: string; thought?: boolean }[] };
+  }[];
+  promptFeedback?: { blockReason?: string };
+}
+
+/** Текст законченного ответа. Обрезанный или прерванный ответ — ошибка. */
+function completeText(data: GeminiGenerateResponse): string {
+  const candidate = data.candidates?.[0];
+  if (candidate === undefined) {
+    const reason = data.promptFeedback?.blockReason;
+    throw new ExternalCompactError(
+      "invalid_response",
+      reason ? `Gemini заблокировал запрос: ${reason}` : "Gemini вернул ответ без текста",
+    );
+  }
+  if (candidate.finishReason === "MAX_TOKENS") {
+    throw new ExternalCompactError("truncated", "Gemini оборвал сводку по лимиту вывода");
+  }
+  if (candidate.finishReason !== "STOP") {
+    throw new ExternalCompactError(
+      "invalid_response",
+      `Gemini не закончил ответ: ${candidate.finishReason ?? "причина не указана"}`,
+    );
+  }
+  const text = (candidate.content?.parts ?? [])
+    .filter((p) => p.thought !== true)
+    .map((p) => p.text ?? "")
+    .join("")
+    .trim();
+  if (text === "") throw new ExternalCompactError("invalid_response", "Gemini вернул ответ без текста");
+  return text;
+}
+
+export interface SummarizeOptions {
+  report?: (key: string, status: number) => void;
+  /** Общий срок вызывающего. Его истечение — не сбой ключа. */
+  signal?: AbortSignal;
+  /** Подмена fetch в тестах. */
+  fetchImpl?: typeof fetch;
+  apiBase?: string;
+  model?: string;
+}
+
+/** Один запрос `generateContent` с переходом на следующий ключ при сбое. */
+export async function summarizeWithGemini(
+  prompt: string,
+  keys: readonly string[],
+  opts: SummarizeOptions = {},
+): Promise<string> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const url = `${opts.apiBase ?? GEMINI_API_BASE}/models/${opts.model ?? SUMMARIZER_MODEL}:generateContent`;
+  const checkDeadline = (): void => {
+    if (opts.signal?.aborted) throw new ExternalCompactError("timed_out", "истёк срок запроса к Gemini");
+  };
+  let lastError = new ExternalCompactError("no_keys", "Нет доступных ключей Gemini");
+  for (const key of keys) {
+    let res: Response | null = null;
+    let body = "";
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      checkDeadline();
+      const timeout = AbortSignal.timeout(SUMMARIZE_TIMEOUT_MS);
+      try {
+        res = await doFetch(url, {
+          method: "POST",
+          redirect: "error",
+          headers: { "content-type": "application/json", "x-goog-api-key": key },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.2 },
+          }),
+          signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+        });
+        // Тело читается под тем же сроком, что и запрос.
+        body = await res.text();
+      } catch {
+        checkDeadline();
+        res = null;
+        break;
+      }
+      if (res.status !== 503 || attempt === 2) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    if (res === null) {
+      opts.report?.(key, 503);
+      lastError = new ExternalCompactError("rate_limited", "Запрос к Gemini не прошёл: сеть или тайм-аут");
+      continue;
+    }
+    if (res.ok) {
+      opts.report?.(key, 200);
+      let data: GeminiGenerateResponse;
+      try {
+        data = JSON.parse(body) as GeminiGenerateResponse;
+      } catch {
+        throw new ExternalCompactError("invalid_response", "Gemini вернул не-JSON ответ");
+      }
+      return completeText(data);
+    }
+    const badKey = res.status === 401 || /API_KEY_INVALID|API key not valid/i.test(body);
+    opts.report?.(key, badKey ? 401 : res.status);
+    const info = mapGeminiHttpError(res.status);
+    lastError = new ExternalCompactError(
+      info.code,
+      `Gemini HTTP ${res.status}: ${body.split(key).join("[redacted]").slice(0, 300)}`,
+    );
+    if (!info.tryNextKey && !badKey) throw lastError;
+  }
+  throw lastError;
+}

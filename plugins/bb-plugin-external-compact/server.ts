@@ -5,17 +5,19 @@ import {
   defineCli,
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
-import { contract, type StatusOutput } from "./src/contract.js";
+import { contract, SUMMARIZER_MODEL, type StatusOutput } from "./src/contract.js";
+import { ExternalCompactError } from "./src/errors.js";
 import {
   compactThread,
   continuationSpawnArgs,
   continuationTargetFrom,
-  ExternalCompactError,
-  exportThreadHistory,
-  summarizeWithGemini,
-  SUMMARIZER_MODEL,
   type CompactThreadDeps,
 } from "./src/external-compact.js";
+import { summarizeWithGemini } from "./src/gemini.js";
+import { HISTORY_EVENT_TYPES, type HistoryEvent } from "./src/history.js";
+
+/** Больше событий за один запрос bb не отдаёт. */
+const EVENTS_PAGE = 100;
 
 export default async function plugin(bb: BbPluginApi) {
   const pool = poolFor(bb.server?.experimental_dataDir);
@@ -57,7 +59,7 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   const deps: CompactThreadDeps = {
-    getKeys,
+    hasKeys: async () => (await getKeys()).length > 0,
     getAutoArchive,
     getThread: async (threadId) => {
       try {
@@ -65,49 +67,39 @@ export default async function plugin(bb: BbPluginApi) {
           bb.sdk.threads.get({ threadId }),
           bb.sdk.threads.defaultExecutionOptions({ threadId }).catch(() => null),
         ]);
-        // provider-devin §11.1 (PLUG-438): модель и reasoning исходного треда.
+        // provider-devin §11.1: модель и reasoning исходного треда.
         return continuationTargetFrom(thread, defaults);
       } catch {
         return null;
       }
     },
-    getUsage: async (threadId) => {
+    getContextWindow: async (threadId) => {
       const ctx = await bb.sdk.threads.context({ threadId }).catch(() => null);
-      return ctx?.usage ?? null;
+      return ctx?.usage?.modelContextWindow || null;
     },
-    exportHistory: (threadId, upToSeq) =>
-      exportThreadHistory(threadId, upToSeq == null ? {} : { upToSeq }),
-    listCutSeqs: async (threadId) => {
-      // Кандидаты на --up-to-seq: концы сообщений агента (item/completed с
-      // item.type === "agentMessage"). Постранично по events.list.
-      const seqs: number[] = [];
+    listEvents: async (threadId) => {
+      const events: HistoryEvent[] = [];
       let afterSeq: string | undefined;
-      const PAGE = "500";
       for (;;) {
         const rows = await bb.sdk.threads.events.list({
           threadId,
           order: "asc",
-          limit: PAGE,
-          types: ["item/completed"],
+          limit: String(EVENTS_PAGE),
+          types: HISTORY_EVENT_TYPES,
           ...(afterSeq ? { afterSeq } : {}),
         });
-        if (rows.length === 0) break;
-        for (const row of rows) {
-          const itemType = (row.data as { item?: { type?: string } } | undefined)?.item?.type;
-          if (itemType === "agentMessage") seqs.push(row.seq);
-        }
-        if (rows.length < Number(PAGE)) break;
+        // Страница может быть короче запрошенной, поэтому конец — только пустая.
+        if (rows.length === 0) return events;
+        for (const row of rows) events.push({ type: row.type, data: row.data });
         afterSeq = String(rows[rows.length - 1].seq);
       }
-      return seqs;
     },
-    summarize: async (history, keys) => {
-      const model = await getModel();
-      return summarizeWithGemini(history, await getKeys(), {
-        model,
-        report: (key, status) => pool.record(key, status === 200 ? "ok" : classify(status))
-      });
-    },
+    summarize: async (prompt, signal) =>
+      summarizeWithGemini(prompt, await getKeys(), {
+        model: await getModel(),
+        signal,
+        report: (key, status) => pool.record(key, status === 200 ? "ok" : classify(status)),
+      }),
     spawnContinuation: async (target, prompt) => {
       if (!target.projectId) {
         throw new ExternalCompactError(
@@ -137,8 +129,9 @@ export default async function plugin(bb: BbPluginApi) {
       summary:
         "Сжать тред бесплатной Gemini (AI Studio) и продолжить в новом треде",
       description:
-        "Экспортирует историю через `bb handoff export`, сводит её gemini-3.6-flash " +
-        "и создаёт новый тред с summary первым сообщением. Исходный тред не удаляется " +
+        "Сжимает новую часть истории треда моделью из настройки model, добавляет сводку " +
+        "к прежним и создаёт новый тред с цепочкой сводок в первом сообщении. " +
+        "Исходный тред не удаляется " +
         "(архивация — настройкой autoArchiveSource, default off).",
       root: cliCommand({
         summary: "Сжать указанный тред и продолжить в новом",

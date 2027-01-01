@@ -3,11 +3,11 @@
  * (спека «Поток» п. 6, «Ограничения»: предупреждение в UI). По «Продолжить»
  * — rpc compactThread; ход операции и ссылка на новый тред — toast (sonner).
  */
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 
-import { contract, SUMMARIZER_MODEL } from "../contract.js";
+import type { contract } from "../contract.js";
 import { compactUiStore } from "./compactUiStore.js";
 
 const TOAST_ID = "external-compact";
@@ -17,6 +17,26 @@ export function CompactDialogHost() {
   const rpc = useRpc<typeof contract>();
   const navigate = useBbNavigate();
   const confirmRef = useRef<HTMLButtonElement>(null);
+  // Модель из настроек: человек соглашается на отправку истории именно ей.
+  const [model, setModel] = useState<string | null>(null);
+  const summarizer = model === null ? "Google AI Studio" : `Google AI Studio, ${model}`;
+
+  useEffect(() => {
+    if (pending === null) return;
+    let cancelled = false;
+    setModel(null);
+    rpc.call("status", {}).then(
+      (status) => {
+        if (!cancelled) setModel(status.model);
+      },
+      () => {
+        // Без ответа диалог называет только сервис; сбой покажет само сжатие.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [pending, rpc]);
 
   useEffect(() => {
     if (pending === null) return;
@@ -34,7 +54,7 @@ export function CompactDialogHost() {
     if (req === null) return;
     toast.loading("Сжатие через внешний провайдер запущено…", {
       id: TOAST_ID,
-      description: `История уходит во внешний суммаризатор (${SUMMARIZER_MODEL})`,
+      description: `История уходит во внешний суммаризатор (${summarizer})`,
     });
     try {
       const result = await rpc.call("compactThread", { threadId: req.threadId });
@@ -57,7 +77,7 @@ export function CompactDialogHost() {
         description: e instanceof Error ? e.message : String(e),
       });
     }
-  }, [rpc, navigate]);
+  }, [rpc, navigate, summarizer]);
 
   if (pending === null) return null;
 
@@ -75,7 +95,7 @@ export function CompactDialogHost() {
           Compact via external provider
         </h2>
         <p id="ec-dialog-desc" className="ec-dialog-desc">
-          История сессии будет отправлена во внешний суммаризатор ({SUMMARIZER_MODEL}). Не
+          История сессии будет отправлена во внешний суммаризатор ({summarizer}). Не
           используйте для тредов с закрытыми секретами. Продолжить?
         </p>
         <div className="ec-dialog-actions">

@@ -54,9 +54,8 @@ export const SUMMARIZER_MODEL = "gemini-3.6-flash";
 /** Минимальный интервал опроса офферов (спека «Поток» п. 1). */
 export const OFFER_POLL_MIN_INTERVAL_MS = 60_000;
 
-/** Минимальная форма usage из `threads.context` для оффера и гейта. */
+/** Минимальная форма usage из `threads.context` для оффера. */
 export interface ThreadUsageLike {
-  usedTokens?: number;
   compactionOfferAt?: string | null;
 }
 
