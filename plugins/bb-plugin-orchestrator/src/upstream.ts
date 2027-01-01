@@ -97,7 +97,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * `git fetch origin <branch>` — one retry when the fetch lost a ref
- * lock race (`cannot lock ref`, `another process`), per spec §5.6.
+ * lock race (including git 2.53 fetch ref failures), per spec §5.6.
  */
 export async function fetchTargetBranch(
   git: UpstreamGit,
@@ -112,7 +112,7 @@ export async function fetchTargetBranch(
   const res = await run();
   if (res.exitCode === 0) return res;
   const out = `${res.stderr}\n${res.stdout}`;
-  if (/cannot lock ref|lock ref|another process/i.test(out)) {
+  if (/cannot lock ref|lock ref|another process|fetching ref \S+ failed: (?:incorrect old value provided|reference already exists)/i.test(out)) {
     return run();
   }
   return res;

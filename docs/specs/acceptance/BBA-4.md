@@ -8,7 +8,7 @@
 ## Дефект
 
 1. **Тесты.** S2 и S3 в `release-publish-retry.test.ts` ждут у проигравшей отправки `cannot lock ref`. git 2.53 пишет другое, поэтому на 7a5866d проходят 26 тестов из 28. Сама публикация работает: она сверяется с удалённой веткой, а не с текстом.
-2. **Плагин.** `fetchTargetBranch` повторяет `git fetch` по выражению `/cannot lock ref|lock ref|another process/i`. На git 2.53 оно гонку не узнаёт, и повтора нет. Поэтому `merge --mark-merged` отказывает с `git-failed`, выкладка на шаге 7 — с `release-refused`, а `reconcileUpstreamPass` пропускает проект до следующего прохода.
+2. **Плагин.** `fetchTargetBranch` повторяет `git fetch` по выражению `/cannot lock ref|lock ref|another process/i`. На git 2.53 оно гонку не узнаёт, и повтора нет. Поэтому `merge --mark-merged` отказывает с `git-failed`, выкладка в режиме `merged-upstream` на шаге 7 — с `release-refused`, а `reconcileUpstreamPass` пропускает проект до следующего прохода.
 
 **Решение: `src/upstream.ts` нужно менять.**
 
@@ -88,7 +88,7 @@ error: fetching ref refs/remotes/origin/main failed: reference already exists
 |---|---|---|
 | S2 | Первой проходит старая отправка | У отправки насоса код 1 и `isLostRefRace` — `true`; дальше прежние проверки |
 | S3 | Первой проходит отправка насоса | То же у старой отправки |
-| R1 | В S2 до цикла — образцы строк | `true`: обе формулировки. `false`: три отказа `push` из таблицы выше; `cannot lock ref … Unable to create '….lock': File exists`; формулировка 2.43 с чужим SHA; формулировка 2.53 для другой ветки; пустая строка |
+| R1 | В S2 до цикла — образцы строк | `true`: обе формулировки. `false`: три отказа `push` из таблицы выше; `cannot lock ref … Unable to create '….lock': File exists`; формулировка 2.43 с чужим SHA; формулировка 2.53 для другой ветки; формулировка 2.53 с чужим SHA; формулировка 2.53 с правильным `repo.head`, но другой причиной отказа; пустая строка |
 | R2 | `assertPublished` | В сообщениях и комментариях нет ни `cannot lock ref`, ни `incorrect old value provided` |
 
 Строка S2 в договоре PLUG-609 («с `cannot lock ref`») читается с этим уточнением.
