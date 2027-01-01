@@ -72,6 +72,14 @@ describe("foldHistory", () => {
     expect(prompt.indexOf("СТАРАЯ")).toBeLessThan(prompt.indexOf("запись 1"));
   });
 
+  it("после истории: сначала перенести всё новое, потом не повторять прежнее", () => {
+    const prompt = buildSummaryPrompt([old], "запись 1");
+    const keep = prompt.indexOf("не пропуская ни одного");
+    expect(keep).toBeGreaterThan(prompt.indexOf("запись 1"));
+    expect(prompt.indexOf("Не переписывай")).toBeGreaterThan(keep);
+    expect(buildSummaryPrompt([], "запись 1")).not.toContain("# Что войдёт в сводку");
+  });
+
   it("большая история: каждый запрос в пределах, ничего не потеряно, сводки не пересказываются", async () => {
     const entries = Array.from({ length: 23 }, (_, i) => `<${i}>` + "я".repeat(MAX_ENTRY_TOKENS - 50));
     const prompts: string[] = [];
@@ -89,14 +97,13 @@ describe("foldHistory", () => {
   });
 
   it("запись больше запроса делится без потерь", async () => {
-    const giant = "ж".repeat(MAX_REQUEST_TOKENS + 5_000);
+    const giant = "§".repeat(MAX_REQUEST_TOKENS + 5_000);
     let seen = 0;
     await foldHistory({ blocks: [], entries: [giant] }, "thr_1", async (p) => {
-      seen += p.split("ж").length - 1;
+      seen += p.split("§").length - 1;
       return "S";
     });
-    const inPrompt = (buildSummaryPrompt([], "").split("ж").length - 1) * 2;
-    expect(seen - inPrompt).toBe(giant.length);
+    expect(seen).toBe(giant.length);
   });
 
   it("справочная часть ограничена и берёт самые новые сводки", async () => {
