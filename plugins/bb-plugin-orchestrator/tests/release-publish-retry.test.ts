@@ -123,6 +123,11 @@ function makeRepo() {
 }
 type Repo = ReturnType<typeof makeRepo>;
 
+function isLostRefRace(stderr: string, repo: Repo): boolean {
+  return stderr.includes(`cannot lock ref 'refs/heads/main': is at ${repo.head} but expected ${repo.base}`) ||
+    stderr.split("\n").some((line) => line.trim() === `! [remote rejected] ${repo.head} -> main (incorrect old value provided)`);
+}
+
 /** Хук: номер вызова — первый свободный каталог `call.N`, выход — по
  * файлу `go.N`. Временный каталог удалён — хук не остаётся висеть. */
 function gate(t: TestContext, repo: Repo, hook = "pre-receive") {
@@ -387,7 +392,7 @@ function assertPublished(w: World, repo: Repo, id: number): void {
   assert.equal(row.published_sha, repo.head);
   assert.equal(w.sent.length, 1, JSON.stringify(w.sent));
   assert.match(w.sent[0]!, /^выложено DEMO-1: /);
-  assert.ok(![...w.sent, ...w.comments].some((m) => /упала на публикации|cannot lock ref/.test(m)));
+  assert.ok(![...w.sent, ...w.comments].some((m) => /упала на публикации|cannot lock ref|incorrect old value provided/.test(m)));
   assert.equal(repo.remoteSha(), repo.head);
   assert.equal(git(repo.remote, ["rev-list", "--count", `${repo.base}..main`]), "1");
   assert.deepEqual(w.tokens(), []);
@@ -917,6 +922,24 @@ async function bothInHook(t: TestContext) {
 }
 
 test(`S2: обе отправки идут, первой проходит старая — ${REPEATS} раз подряд`, async (t) => {
+  const sampleRepo = makeRepo();
+  const { head, base } = sampleRepo;
+  for (const text of [
+    `cannot lock ref 'refs/heads/main': is at ${head} but expected ${base}`,
+    ` ! [remote rejected] ${head} -> main (incorrect old value provided)`,
+  ]) assert.ok(isLostRefRace(text, sampleRepo), text);
+  for (const text of [
+    `! [remote rejected] main -> main (reference already exists)`,
+    `! [remote rejected] main -> main (pre-receive hook declined)`,
+    `! [rejected] main -> main (non-fast-forward)`,
+    `cannot lock ref 'refs/heads/main': Unable to create 'main.lock': File exists`,
+    `cannot lock ref 'refs/heads/main': is at ${base} but expected ${base}`,
+    `! [remote rejected] ${head} -> other (incorrect old value provided)`,
+    `! [remote rejected] ${base} -> main (incorrect old value provided)`,
+    `! [remote rejected] ${head} -> main (pre-receive hook declined)`,
+    "",
+  ]) assert.ok(!isLostRefRace(text, sampleRepo), text);
+
   for (let i = 1; i <= REPEATS; i += 1) {
     const { repo, g, w, id, old, tick } = await bothInHook(t);
     g.open(1);
@@ -925,7 +948,7 @@ test(`S2: обе отправки идут, первой проходит ста
     await tick;
     assert.equal(w.pushes.length, 1);
     assert.equal(w.pushes[0]!.exitCode, 1, `отправка насоса обязана проиграть (${i})`);
-    assert.match(w.pushes[0]!.stderr, /cannot lock ref/);
+    assert.ok(isLostRefRace(w.pushes[0]!.stderr, repo), w.pushes[0]!.stderr);
     assertPublished(w, repo, id);
   }
 });
@@ -939,7 +962,7 @@ test(`S3: обе отправки идут, первой проходит отп
     g.open(1);
     const lost = await old.done;
     assert.equal(lost.code, 1, `старая отправка обязана проиграть (${i})`);
-    assert.match(lost.stderr, /cannot lock ref/);
+    assert.ok(isLostRefRace(lost.stderr, repo), lost.stderr);
     await w.tick();
     assertPublished(w, repo, id);
   }
