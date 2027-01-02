@@ -7,10 +7,39 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import {
+  formatBuildMatchLog,
   verifyInstalledBuild,
   writeBuildInfo,
   type BuildVerificationResult,
 } from "../src/build-check.js";
+
+test("§24.3 build match log: formats a known commit as an 8-character SHA", () => {
+  assert.equal(
+    formatBuildMatchLog({ expectedCommit: "6d3ecf58e010d12a4f4b5b82715833e5f0cbe727" }),
+    "orchestrator: installed build matches code (6d3ecf58)",
+  );
+});
+
+test("§24.3 build match log: explains timestamp match when commit is unknown", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "build-check-unknown-"));
+  try {
+    const distDir = path.join(tmpDir, "dist");
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".git"));
+    fs.writeFileSync(path.join(distDir, "server.js"), "console.log('server');");
+    fs.writeFileSync(path.join(distDir, "app.js"), "console.log('app');");
+
+    const result = await verifyInstalledBuild({ pluginRoot: tmpDir });
+    const expected = "orchestrator: installed build matches code (by file timestamps, commit unknown)";
+    assert.equal(result.outcome, "MATCH");
+    assert.equal(result.expectedCommit, undefined);
+    assert.equal(formatBuildMatchLog(result), expected);
+    assert.equal(formatBuildMatchLog({ expectedCommit: "" }), expected);
+    assert.doesNotMatch(formatBuildMatchLog(result), /undefined/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test("§24.3 build verification: returns MISSING_BUILD when dist or artifacts are missing", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "build-check-missing-"));

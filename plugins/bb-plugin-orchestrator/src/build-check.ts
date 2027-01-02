@@ -26,6 +26,14 @@ export interface BuildVerificationResult {
   builtAt?: number;
 }
 
+export function formatBuildMatchLog(
+  result: Pick<BuildVerificationResult, "expectedCommit">,
+): string {
+  return result.expectedCommit
+    ? `orchestrator: installed build matches code (${result.expectedCommit.slice(0, 8)})`
+    : "orchestrator: installed build matches code (by file timestamps, commit unknown)";
+}
+
 export interface BuildInfo {
   gitSha: string;
   builtAt: number;
