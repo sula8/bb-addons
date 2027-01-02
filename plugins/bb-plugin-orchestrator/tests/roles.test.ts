@@ -1967,8 +1967,8 @@ test("PLUG-548 CR2: approvalMode=auto — orchestrator и architect несут �
 test("PLUG-548 CR2: бюджет — точные длины §35.6 п.4 и предел 2500 для всех ролей и режимов", () => {
   const table: Record<string, [number, number, number, number]> = {
     // RU default / RU long / EN default / EN long
-    "orchestrator:auto": [2204, 2431, 2192, 2419],
-    "orchestrator:manual": [1633, 1860, 1690, 1917],
+    "orchestrator:auto": [2175, 2402, 2150, 2377],
+    "orchestrator:manual": [1604, 1831, 1648, 1875],
     "architect:auto": [2178, 2405, 2209, 2436],
     "architect:manual": [1219, 1446, 1287, 1514],
   };
@@ -1998,8 +1998,8 @@ test("PLUG-548 CR2: имя уровня ревью из политики (review
   assert.equal(long64.length, 64);
   assert.match(long64, /^[a-z-]+$/);
   const cases: [string, number, number][] = [
-    ["review-standard", 2440, 2428],
-    [long64, 2489, 2477],
+    ["review-standard", 2411, 2386],
+    [long64, 2460, 2435],
   ];
   for (const [name, ruLen, enLen] of cases) {
     const policy = plug548Policy(name);
@@ -2044,6 +2044,18 @@ test("PLUG-548 CR2: имя уровня ревью из политики (review
         (e: unknown) => e instanceof OrchestratorError && e.code === "unknown-level",
       );
     }
+  }
+});
+
+test("BBA-5 G2: mandatory PR merge path fits both coordinator catalogs", () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    const text = roleInstructions("orchestrator", {
+      t, approvalMode: "auto", handoffPath: PLUG548_LONG_HANDOFF, reviewLevel: "r".repeat(64),
+    });
+    assert.match(t("role.mand.orchestrator"), /bb orchestrator pr-merge <KEY>/);
+    assert.match(text, /gh pr create\/merge/);
+    assert.ok(text.length <= 2500);
   }
 });
 

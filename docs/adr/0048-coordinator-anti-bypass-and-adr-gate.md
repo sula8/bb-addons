@@ -2,6 +2,7 @@
 
 - Статус: accepted (2026-11-29)
 - Связанные спеки: [orchestrator.md §35](../specs/orchestrator.md) (ревизия 34.25), [orchestrator-release.md §2, §3](../specs/orchestrator-release.md) (ревизия 11.15)
+- Изменено [ADR-0111](0111-orchestrator-own-pr-merge.md) [new] (2027-01-02): PR своей выкладки координатор может слить командой `bb orchestrator pr-merge <KEY>` [new] с разрешения владельца. Запрет прямых команд и обнаружение обхода (п.2 решения) действуют без изменений.
 
 Пути ниже даны от корня репозитория; `<plugin>` — `plugins/bb-plugin-orchestrator`.
 

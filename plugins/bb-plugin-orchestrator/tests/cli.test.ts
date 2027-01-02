@@ -2423,9 +2423,17 @@ test("§18.6: invalid handoffPath — status error, the default is used", async 
 test("§18.6: the 2500 limit applies to the REAL handoffPath", async () => {
   // fits under the default path, overflows under a 256-char one —
   // the document is ignored whole and the mandatory tail stays
+  const addition = "y".repeat(700);
+  const roleTexts = JSON.stringify({ orchestrator: addition });
+  const defaultHost = await hostWith({ roleTexts });
+  assert.doesNotMatch(defaultHost.harness.needsConfigurationMessages.join(" "), /roleTexts/);
+  const defaultResolved = await defaultHost.harness.resolveAgentConfiguration(
+    makePluginAgentConfigurationContext({}),
+  );
+  assert.ok(defaultResolved.instructions?.includes(addition), "addition accepted with default path");
   const host = await hostWith({
     handoffPath: "/" + "p".repeat(255),
-    roleTexts: JSON.stringify({ orchestrator: "y".repeat(650) }),
+    roleTexts,
   });
   assert.match(
     host.harness.needsConfigurationMessages.join(" "),
