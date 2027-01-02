@@ -301,6 +301,7 @@ import {
   syncInstalledGateHooks,
   writeLeaksSnapshot,
 } from "./src/release.js";
+import { formatPrMerge, runPrMerge } from "./src/pr-merge.js";
 import {
   applyAcceptedProjectChecks,
   canonicalProjectChecksMap,
@@ -11347,6 +11348,11 @@ export async function createPlugin(
         usage: t("cli.releaseUsage"),
       },
       {
+        name: "pr-merge",
+        summary: t("cli.prMergeSummary"),
+        usage: t("cli.prMergeUsage"),
+      },
+      {
         name: "bootstrap",
         summary: t("cli.helpBootstrapS"),
         usage: t("cli.bootstrapUsage"),
@@ -11551,6 +11557,7 @@ export async function createPlugin(
             "cancel",
             "merge",
             "release",
+            "pr-merge",
             "helper",
             "kb",
             "dequeue",
@@ -13544,6 +13551,19 @@ export async function createPlugin(
                 instructions: text,
               })
             : { exitCode: 0, stdout: text + "\n" };
+        }
+
+        if (cmd === "pr-merge") {
+          const key = argv[1];
+          if (argv[0] !== cmd || !key || !/^[A-Za-z][A-Za-z0-9]*-[0-9]+$/.test(key) ||
+              !(argv.length === 2 || (argv.length === 3 && argv[2] === "--json"))) {
+            throw new OrchestratorError("invalid-arguments", t("cli.prMergeUsage"));
+          }
+          if (!ctx.threadId) throw new OrchestratorError("no-caller-thread", t("cli.noCallerThread"));
+          const result = await runPrMerge({
+            taskKey: key, caller: await callerFacts(ctx.threadId), signal: ctx.signal,
+          }, releaseDeps);
+          return json ? jsonOk(result) : { exitCode: 0, stdout: formatPrMerge(result, t) + "\n" };
         }
 
         if (cmd === "release") {

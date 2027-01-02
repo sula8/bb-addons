@@ -811,6 +811,28 @@ publish changed; `stopOnFail` — a failed required command skips all
 later ones; `installsDeps` — a successful command clears the plugins'
 "dependencies changed — reinstall manually" skip.
 
+### Merging a release PR on GitHub
+
+By default the owner merges the PR. Before enabling this in any working
+project, complete the [test repository checks](../../docs/specs/acceptance/BBA-5.md#стенд),
+including unstarted required checks, administrator and ruleset bypass rights,
+and checks on the test merge commit. If any assumption fails, leave it off everywhere.
+
+Only the owner may set `release.projects.<id>.allowPrMerge` to `true` and
+select **Accept**. This applies only to a GitHub `pr` target. The key in
+`defaults` has no effect. Confirm again after changing the target branch,
+action or provider, or re-enabling the key. Agents must never confirm it.
+The plugin cannot distinguish an owner click from the same RPC by an agent.
+
+When the release notice permits it, the coordinator runs
+`bb orchestrator pr-merge <KEY> [--json]`. The plugin checks the latest
+published release against the current shared push origin, both branches and
+the exact published head. It requires a clean PR and blocks even on optional
+failed checks. With no checks it waits until two minutes after publication.
+Use `gh pr checks <url> --watch` and retry. GitHub receives one merge commit
+request pinned to the head SHA. Direct merge commands remain forbidden.
+Retries are safe. The usual poll completes the task and queue.
+
 ### GitLab and other PR providers
 
 `prProvider` is set in the `defaults`/`projects` layers; a project's

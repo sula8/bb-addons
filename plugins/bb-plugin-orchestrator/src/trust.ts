@@ -3,14 +3,14 @@
  * настроек. Хешируются исполняемые поля слоёв release-конфига —
  * `postPublish.commands`, `checks`, `prProvider` с типом command — и
  * хуки событий `eventHooks` (PLUG-246, контекст `plugin:` — настройка
- * уровня плагина, не слоя проекта). Первый снимок — молча; расхождение
+ * уровня плагина, не слоя проекта). Первый снимок — молча, кроме allowPrMerge. Расхождение
  * — предупреждение в лог и одна строка координаторам с незавершёнными
  * делегированиями/выкладками; имена и хеши в `exec-settings-changes`,
  * значения не печатаются.
  */
 import { createHash } from "node:crypto";
 import type { EventHookSetting } from "./events.js";
-import type { ReleaseConfig, ReleaseProjectLayer } from "./release-config.js";
+import { resolveProject, type ReleaseConfig, type ReleaseProjectLayer, type ResolvedProject } from "./release-config.js";
 import { ACTIVE_STATUSES } from "./store.js";
 import type { DelegationStore } from "./store.js";
 import { T_RU, type T } from "./i18n/index.js";
@@ -30,6 +30,21 @@ const hashEntry = (v: unknown): string =>
     .update(JSON.stringify(v) ?? "")
     .digest("hex")
     .slice(0, 16);
+
+const mergeKey = (id: string) => `${id}:allowPrMerge`;
+const mergeHash = ({ target, prProvider }: ResolvedProject) =>
+  hashEntry({ action: target.action, branch: target.branch, provider: prProvider.type });
+
+/** Recompute from live settings even if the snapshot check hasn't run yet. */
+export function prMergePermission(store: DelegationStore, id: string, project: ResolvedProject) {
+  if (!project.allowPrMerge) return "pr-merge-disabled";
+  if (project.excluded || project.target.action !== "pr" || project.prProvider.type !== "github") {
+    return "pr-merge-unsupported";
+  }
+  const latest = store.latestExecConfirmation(mergeKey(id));
+  return latest?.state === "kept" && latest.new_hash === mergeHash(project)
+    ? null : "pr-merge-unconfirmed";
+}
 
 /** §18.4/§18.5 + §41.9 п.10: карта «ключ → хеш» исполняемых настроек. Хуки —
  * контекст `plugin`, команды проверок слоёв `projectConfigs` — контекст `projectConfigs:`. */
@@ -63,7 +78,10 @@ export function execSettingsFingerprint(
     }
   };
   layer("defaults", cfg.defaults);
-  for (const [id, l] of Object.entries(cfg.projects)) layer(id, l);
+  for (const [id, l] of Object.entries(cfg.projects)) {
+    layer(id, l);
+    if (l.allowPrMerge) out[mergeKey(id)] = mergeHash(resolveProject(cfg, id));
+  }
   return out;
 }
 
@@ -135,7 +153,7 @@ export function execSettingsChangedKeys(store: DelegationStore): string[] {
 
 /**
  * Сверить текущие исполняемые настройки со снимком. Первый снимок —
- * молча. При расхождении: снимок обновляется, список ключей пишется в
+ * молча, кроме allowPrMerge. При расхождении: снимок обновляется, список ключей пишется в
  * plugin_meta, warn в лог и по одной строке координаторам с активной
  * работой (делегирования dispatching/running, выкладки
  * auditing/publishing). Возвращает список расхождений.
@@ -198,15 +216,16 @@ export async function checkExecSettings(deps: {
     next[HOOKS_BROKEN_KEY] = hashEntry(deps.hooksRaw ?? "");
   }
   const prevRaw = deps.store.metaGet(SNAPSHOT_KEY);
-  if (prevRaw === undefined) {
-    deps.store.metaSet(SNAPSHOT_KEY, JSON.stringify(next));
-    return [];
-  }
   let prev: Record<string, string> = {};
-  try {
-    prev = JSON.parse(prevRaw) as Record<string, string>;
-  } catch {
-    /* битый снимок — как первый */
+  if (prevRaw === undefined) {
+    prev = { ...next };
+    for (const id of Object.keys(deps.cfg?.projects ?? {})) delete prev[mergeKey(id)];
+  } else {
+    try {
+      prev = JSON.parse(prevRaw) as Record<string, string>;
+    } catch {
+      /* Force a comparison against every current key. */
+    }
   }
   // §41.9 п.10: перенос при битом `release` пропускает ключи `HOOKS_KEY_PREFIX`
   // и `PROJECT_CONFIGS_KEY_PREFIX`; перенос при `projectConfigsBroken` берёт
@@ -253,7 +272,7 @@ export async function checkExecSettings(deps: {
     if (!(k in next)) changes.push({ key: k, prev: v, next: "" });
   }
   if (!changes.length) {
-    if (migratedProjectConfigsInit) {
+    if (prevRaw === undefined || migratedProjectConfigsInit) {
       deps.store.metaSet(SNAPSHOT_KEY, JSON.stringify(next));
     }
     return [];

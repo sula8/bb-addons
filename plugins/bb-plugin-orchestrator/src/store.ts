@@ -3802,6 +3802,13 @@ export class DelegationStore {
     ).all() as SettingConfirmationRow[];
   }
 
+  latestExecConfirmation(setting: string): SettingConfirmationRow | undefined {
+    return this.db.prepare(
+      `SELECT * FROM setting_confirmations
+       WHERE kind = 'exec' AND setting = ? ORDER BY id DESC LIMIT 1`,
+    ).get(setting) as SettingConfirmationRow | undefined;
+  }
+
   hasExecSettingConfirmations(): boolean {
     return this.db.prepare(
       "SELECT 1 FROM setting_confirmations WHERE kind = 'exec' LIMIT 1",
