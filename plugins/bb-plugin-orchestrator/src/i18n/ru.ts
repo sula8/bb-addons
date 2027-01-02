@@ -766,6 +766,7 @@ export const RU: Record<string, string> = {
   "prm.changed": "Выкладка изменилась во время проверки.",
   "prm.cancelled": "Команда отменена.",
   "prm.graph": "Узел очереди {node}/{status}. Для слияния нужен release/pr_open.",
+  "prm.waitForRelease": "Дождитесь выкладки задачи.",
   "prm.resume": "Если PR закрыт, переоткройте его. Дождитесь open по опросу, выполните bb orchestrator resume {taskKey} и через минуту повторите pr-merge.",
   "prm.pr-foreign": "Не удалось подтвердить репозиторий, координатора, задачу или ветки PR.",
   "prm.pr-closed": "PR закрыт без слияния.",

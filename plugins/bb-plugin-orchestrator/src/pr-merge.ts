@@ -168,8 +168,10 @@ function checkRelease(input: Input, deps: ReleaseDeps, config: ReleaseConfig, pr
   const strict = !!task && (typeof deps.workGraphMode === "function"
     ? deps.workGraphMode(task.project_id) : deps.workGraphMode) === "strict";
   if (strict && (task.node !== "release" || task.status !== "pr_open")) {
+    const hint = task.status === "stalled" ? t("prm.resume", { taskKey: row.task_key })
+      : task.status === "running" ? t("prm.minute") : t("prm.waitForRelease");
     throw new OrchestratorError("pr-merge-not-ready", t("prm.graph", { node: task.node, status: task.status }),
-      task.status === "stalled" ? t("prm.resume", { taskKey: row.task_key }) : t("prm.minute"));
+      hint);
   }
   const address = parsePrUrl(row.pr_url);
   if (!address) throw refusal(t, "pr-merge-unsupported");
@@ -320,12 +322,15 @@ export async function runPrMerge(input: Input, deps: ReleaseDeps) {
     }
   } catch (e) {
     const code = e instanceof OrchestratorError ? e.code : "internal-error";
-    if (code !== "plugin-disposed") {
-      const row = deps.store.latestReleaseByTask(key);
-      const number = row?.pr_url && parsePrUrl(row.pr_url)?.number;
-      const sha = fullSha(row?.published_sha) ? row.published_sha.slice(0, 7) : "-";
-      deps.log?.warn?.(`pr-merge ${key} ${code} #${number || "-"} ${sha}`);
+    let row: ReleaseRow | undefined;
+    try {
+      row = deps.store.latestReleaseByTask(key);
+    } catch {
+      // Reload may have closed the database. Keep the original refusal or PUT outcome.
     }
+    const number = row?.pr_url && parsePrUrl(row.pr_url)?.number;
+    const sha = fullSha(row?.published_sha) ? row.published_sha.slice(0, 7) : "-";
+    deps.log?.warn?.(`pr-merge ${key} ${code} #${number || "-"} ${sha}`);
     throw e;
   }
 }

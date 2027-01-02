@@ -1,13 +1,16 @@
 /** BBA-5. Real store, trust snapshot, pump and queue. All processes are fake. */
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { afterEach } from "node:test";
 import Database from "better-sqlite3";
 import type { BbCliResult } from "../src/bb-cli.js";
 import { OrchestratorError } from "../src/errors.js";
-import { T_RU } from "../src/i18n/index.js";
+import { createT, T_RU } from "../src/i18n/index.js";
 import { createInstanceState } from "../src/instance-state.js";
 import { parsePolicy } from "../src/policy.js";
-import { formatPrMerge, judgePrMerge, runPrMerge } from "../src/pr-merge.js";
+import { formatPrMerge, judgePrMerge, readPrForMerge, runPrMerge } from "../src/pr-merge.js";
 import { parseReleaseConfig } from "../src/release-config.js";
 import { pumpReleases, runRelease, type ReleaseDeps } from "../src/release.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
@@ -537,6 +540,24 @@ test("M30: recovery from the database image at PUT, without another command", as
   }
 });
 
+test("M26/M30: reload during a failed read preserves the refusal before PUT", async () => {
+  const w = await setup();
+  w.fake.read = async () => { w.db.close(); return fail; };
+  await assert.rejects(runPrMerge(input, w.deps), { code: "pr-read-failed" });
+  assert.equal(w.puts(), 0);
+  assert.deepEqual(w.warnings, [`pr-merge ${KEY} pr-read-failed #- -`]);
+});
+
+test("M30: reload after dispatching PUT preserves an uncertain outcome", async () => {
+  const w = await setup();
+  w.fake.put = async () => { w.db.close(); throw Error("disconnected"); };
+  w.fake.read = async i => i === 1 ? graph() : fail;
+  await assert.rejects(runPrMerge(input, w.deps), { code: "pr-merge-unclear" });
+  assert.equal(w.puts(), 1);
+  assert.equal(w.reads(), 2);
+  assert.deepEqual(w.warnings, [`pr-merge ${KEY} pr-merge-unclear #- -`]);
+});
+
 test("M31: byte-exact opened/updated notice with and without permission", async () => {
   for (const existed of [false, true]) {
     for (const permission of ["kept", "pending", "none"] as const) {
@@ -664,15 +685,18 @@ test("M34: a merge on B never invalidates an in-flight poll on A", async () => {
   }
 });
 
+function prepareRelease(w: World, taskKey: string) {
+  const d = w.store.insert({ taskKey, projectId: "queue", coordinatorThreadId: "coord", level: "medium",
+    route: "r", preset: "p", provider: "codex" });
+  w.store.setRoundResult(d.id, { branch: "feat", sha: HEAD, commits: 1, dirty: false });
+  w.store.setStatus(d.id, "done");
+  w.store.setMerged(d.id, { into: "feat", sha: HEAD });
+}
+
 test("M35: release and merge exclude each other per task, exceptions release the lock", async () => {
   const w = await setup();
-  for (const taskKey of [KEY, OTHER]) {
-    const d = w.store.insert({ taskKey, projectId: "queue", coordinatorThreadId: "coord", level: "medium",
-      route: "r", preset: "p", provider: "codex" });
-    w.store.setRoundResult(d.id, { branch: "feat", sha: HEAD, commits: 1, dirty: false });
-    w.store.setStatus(d.id, "done");
-    w.store.setMerged(d.id, { into: "feat", sha: HEAD });
-  }
+  prepareRelease(w, KEY);
+  prepareRelease(w, OTHER);
   const read = barrier();
   w.fake.git = async () => { await read.hold(); return ok("git@github.com:o/r.git"); };
   const merge = w.run();
@@ -680,6 +704,7 @@ test("M35: release and merge exclude each other per task, exceptions release the
   await assert.rejects(runRelease(input, w.deps), {
     code: "release-refused", message: T_RU("rel.prMergeInProgress", { taskKey: KEY }),
   });
+  await w.refuse("pr-merge-not-ready", { noRead: true });
   const held = barrier();
   w.deps.threads.get = async () => { await held.hold(); throw Error("inside release"); };
   const other = runRelease({ ...input, taskKey: OTHER }, w.deps);
@@ -703,8 +728,57 @@ test("M35: release and merge exclude each other per task, exceptions release the
   assert.equal(w.deps.instanceState!.prMergeLocks.size, 0);
 });
 
+test("M35a: the copy lock refuses the second release, the first still excludes pr-merge", async t => {
+  const w = await setup();
+  prepareRelease(w, KEY);
+  const repo = mkdtempSync(join(tmpdir(), "pr-merge-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const gitDir = join(repo, ".git");
+  mkdirSync(gitDir);
+  const gate = barrier();
+  const bbRun = w.deps.bbCli.run;
+  w.deps.bbCli.run = async (args, opts) => args[0] === "project"
+    ? ok(JSON.stringify([{ id: "queue", sources: [{ type: "local_path", path: repo, isDefault: true }] }]))
+    : bbRun(args, opts);
+  w.deps.threads.get = async ({ threadId }) => ({ id: threadId, environmentPath: repo });
+  w.fake.git = async args => {
+    if (args.includes("worktree")) return ok(`worktree ${repo}\0\0`);
+    if (args.includes("--absolute-git-dir") || args.includes("--git-common-dir")) return ok(gitDir);
+    if (args.includes("status")) { await gate.hold(); return ok(" M dirty"); }
+    return ok(HEAD);
+  };
+  const first = runRelease(input, w.deps);
+  await Promise.race([gate.entered, first]);
+  try {
+    await assert.rejects(runRelease(input, w.deps), { code: "merge-in-progress" });
+    await w.refuse("pr-merge-not-ready", { noRead: true });
+  } finally {
+    gate.release();
+    await assert.rejects(first, { code: "dirty-coordinator" });
+  }
+  assert.equal(w.deps.instanceState!.prMergeLocks.size, 0);
+});
+
+test("M35b: the second release still excludes pr-merge when the first finishes", async () => {
+  const w = await setup();
+  prepareRelease(w, KEY);
+  const a = barrier(), b = barrier();
+  w.deps.threads.get = async () => { await a.hold(); throw Error("first"); };
+  const first = runRelease(input, w.deps);
+  await Promise.race([a.entered, first]);
+  w.deps.threads.get = async () => { await b.hold(); throw Error("second"); };
+  const second = runRelease(input, w.deps);
+  await Promise.race([b.entered, second]);
+  a.release();
+  await assert.rejects(first, /first/);
+  await w.refuse("pr-merge-not-ready", { noRead: true });
+  b.release();
+  await assert.rejects(second, /second/);
+  assert.equal(w.deps.instanceState!.prMergeLocks.size, 0);
+});
+
 test("M36a,c,d,e: strict graph uses queue project, permission uses settings project", async () => {
-  for (const [node, status] of [["release", "running"], ["release", "stalled"], ["code", "running"]]) {
+  for (const [node, status] of [["release", "running"], ["release", "stalled"], ["code", "running"], ["release", "queued"]]) {
     const w = await setup();
     w.queue(node, status);
     w.deps.workGraphMode = id => id === "queue" ? "strict" : "off";
@@ -712,6 +786,15 @@ test("M36a,c,d,e: strict graph uses queue project, permission uses settings proj
     if (status === "stalled") {
       assert.match(e.hint!, /resume DEMO-1/);
       assert.doesNotMatch(e.hint!, /release/);
+    } else if (status === "queued") {
+      assert.match(e.hint!, /дождитесь выкладки задачи/i);
+      assert.doesNotMatch(e.hint!, /минут/);
+      w.deps.t = createT("en");
+      const en = await w.refuse("pr-merge-not-ready", { noRead: true });
+      assert.match(en.hint!, /wait for .*task.*release/i);
+      assert.doesNotMatch(en.hint!, /minute/);
+    } else {
+      assert.equal(e.hint, T_RU("prm.minute"));
     }
     for (const mode of ["off", "shadow"] as const) {
       w.deps.workGraphMode = id => id === "queue" ? mode : "strict";
@@ -721,8 +804,8 @@ test("M36a,c,d,e: strict graph uses queue project, permission uses settings proj
   }
 });
 
-test("M36b: resume after reopen vs. a queue pass with pr_state explicitly closed", async () => {
-  for (const early of [false, true]) {
+test("M36b: polling sees the reopened PR before resume, after resume or only after the queue pass", async () => {
+  for (const poll of ["before-resume", "after-resume", "still-closed"]) {
     const w = await setup();
     w.queue();
     w.due();
@@ -731,25 +814,56 @@ test("M36b: resume after reopen vs. a queue pass with pr_state explicitly closed
     assert.equal(w.row().pr_state, "closed");
     await w.pass();
     assert.equal(w.task().status, "stalled");
-    if (!early) {
+    const pollOpen = async () => {
       w.due();
       w.fake.view = async () => view("OPEN");
       await w.tick();
       assert.equal(w.row().pr_state, "open");
-    }
+    };
+    if (poll === "before-resume") await pollOpen();
     await runResume(KEY, undefined, { store: w.store, workGraphMode: "strict", now: w.deps.now,
       ctx: { threadId: "coord" } as Parameters<typeof runResume>[2]["ctx"] });
     assert.equal(w.task().status, "running");
     await w.refuse("pr-merge-not-ready", { noRead: true });
-    if (early) w.db.prepare("UPDATE releases SET pr_state='closed' WHERE id=?").run(w.id);
-    assert.equal(w.row().pr_state, early ? "closed" : "open");
+    if (poll === "after-resume") await pollOpen();
+    const closed = poll === "still-closed";
+    assert.equal(w.row().pr_state, closed ? "closed" : "open");
     await w.pass();
-    assert.equal(w.task().status, early ? "stalled" : "pr_open");
-    if (early) await w.refuse("pr-merge-not-ready", { noRead: true });
+    assert.equal(w.task().status, closed ? "stalled" : "pr_open");
+    if (closed) await w.refuse("pr-merge-not-ready", { noRead: true });
     else {
       await w.run();
       assert.equal(w.puts(), 1);
     }
+  }
+});
+
+test("I1: missing GitHub fields fail closed, only an explicit null rollup means no checks", async () => {
+  const w = await setup();
+  const address = { host: "github.com", owner: "o", repo: "r", number: "1" };
+  const row = { published_sha: HEAD, publish_branch: "feat", target_branch: "main", updated_at: NOW - 120000 };
+  async function verdict(response: BbCliResult) {
+    w.fake.read = async () => response;
+    const pr = await readPrForMerge(w.deps, address, 60000);
+    assert.ok(pr);
+    return judgePrMerge(pr, row, NOW);
+  }
+  assert.equal(await verdict(graph()), "merge");
+  assert.equal(await verdict(graph({ checks: null })), "merge");
+  const commit = "commits.nodes.0.commit";
+  const rollup = commit + ".statusCheckRollup";
+  for (const path of ["state", "isCrossRepository", "headRefName", "baseRefName", "headRefOid",
+    "isDraft", "mergeable", "mergeStateStatus", "reviewDecision", "commits", "commits.nodes",
+    commit, commit + ".oid", rollup, rollup + ".state"]) {
+    const body = JSON.parse(graph().stdout);
+    const parts = path.split(".");
+    const field = parts.pop()!;
+    const parent = parts.reduce((obj, key) => obj[key], body.data.repository.pullRequest);
+    assert.ok(Object.hasOwn(parent, field), path);
+    delete parent[field];
+    const result = await verdict(ok(JSON.stringify(body)));
+    assert.notEqual(result, "merge", path);
+    if (path === rollup) assert.equal(result, "pr-blocked");
   }
 });
 

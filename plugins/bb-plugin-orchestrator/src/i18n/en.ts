@@ -768,6 +768,7 @@ export const EN: Record<string, string> = {
   "prm.changed": "The release changed during verification.",
   "prm.cancelled": "The command was cancelled.",
   "prm.graph": "The queue is at {node}/{status}. Merging requires release/pr_open.",
+  "prm.waitForRelease": "Wait for the task to be released.",
   "prm.resume": "Reopen the PR if closed. Wait for polling to record open, run bb orchestrator resume {taskKey}, then retry pr-merge in a minute.",
   "prm.pr-foreign": "Could not verify the repository, coordinator, task or branches for this PR.",
   "prm.pr-closed": "The PR was closed without merging.",

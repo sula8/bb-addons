@@ -3953,14 +3953,17 @@ export async function runRelease(
   const accepted = await acceptTask(input, deps);
   const key = normalizeTaskKey(accepted.taskKey);
   const locks = instOf(deps).prMergeLocks;
-  if (locks.has(key)) {
+  const lock = locks.get(key) ?? { releases: 0 };
+  if (lock === "pr-merge") {
     throw new OrchestratorError("release-refused", t("rel.prMergeInProgress", { taskKey: key }));
   }
-  locks.set(key, "release");
+  // Only pr-merge is exclusive here. The release row and copy lock arbitrate parallel releases.
+  lock.releases++;
+  locks.set(key, lock);
   try {
     return await releaseAcceptedTask(input, deps, config, policyLoad, accepted);
   } finally {
-    locks.delete(key);
+    if (--lock.releases === 0) locks.delete(key);
   }
 }
 

@@ -79,7 +79,7 @@ export interface OrchestratorInstanceState {
   /** release r11.40 «Повтор публикации после обрыва» п.1 (PLUG-609): выкладки,
    * о чьём ожидании живого `git` этот экземпляр уже записал в журнал. */
   readonly publishWaits: Set<number>;
-  readonly prMergeLocks: Map<string, "release" | "pr-merge">;
+  readonly prMergeLocks: Map<string, { releases: number } | "pr-merge">;
   readonly prMergeSeq: Map<string, number>;
   /** §48.3 п.8: ворота самоперезагрузки — unix ms, до которого новая работа получает plugin-reloading. */
   selfReloadGateUntil: number | null;
