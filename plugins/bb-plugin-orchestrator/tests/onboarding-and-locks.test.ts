@@ -20,10 +20,25 @@ import { projectLocalPath } from "../src/delegate-base.js";
 import { buildAdrAuditNote, docsForChanges, isCodeFile } from "../src/release.js";
 import { roleInstructions, ROLE_IDS, ROLE_INSTRUCTIONS_MAX } from "../src/roles.js";
 import { createT } from "../src/i18n/index.js";
+import { parseReleaseConfig, resolveProject } from "../src/release-config.js";
 
 describe("Architectural Locks 1–3: onboarding, coordinator anti-bypass & ADR gate (ADR-0048)", () => {
   beforeEach(() => {
     resetOnboardingCacheForTests();
+  });
+
+  it("BBA-5 G1: allowPrMerge never exempts direct commands", () => {
+    const cfg = parseReleaseConfig(JSON.stringify({
+      projects: { demo: { target: { action: "pr", branch: "main" }, allowPrMerge: true } },
+    }));
+    assert.equal(resolveProject(cfg.config!, "demo").allowPrMerge, true);
+    for (const command of ["gh pr merge 1", "gh api -X PUT repos/o/r/pulls/1/merge",
+      "bb orchestrator pr-merge DEMO-1 && gh pr merge 1"]) {
+      assert.equal(detectCoordinatorBypassCommand(command).bypassed, true, command);
+    }
+    for (const command of ["bb orchestrator pr-merge DEMO-1", "gh pr checks 1 --watch"]) {
+      assert.equal(detectCoordinatorBypassCommand(command).bypassed, false, command);
+    }
   });
 
   it("Lock 1a: deriveTaskPrefix derives clean collision-free uppercase prefixes", () => {

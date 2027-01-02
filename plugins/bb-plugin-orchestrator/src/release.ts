@@ -212,6 +212,7 @@ import type {
   TaskCleanupSummary,
 } from "./janitor.js";
 import type { CmdRunner } from "./cmd.js";
+import { prMergePermission } from "./trust.js";
 import { isCoordinator, type ExecutorProbes, type ThreadFacts } from "./agent-config.js";
 import { dispatchToRoute, readPresetSnapshotForAdmission, type DispatchStepsDeps } from "./delegate.js";
 import type { WatchdogThreadEvent } from "./watchdog.js";
@@ -256,7 +257,7 @@ export function abortActiveReleaseChecks(
   map.clear();
 }
 
-function instOf(
+export function instOf(
   deps: Pick<ReleaseDeps, "instanceState" | "store" | "instanceId">,
 ): OrchestratorInstanceState {
   return resolveInstanceState(deps.instanceState, deps.store, deps.instanceId);
@@ -3877,10 +3878,10 @@ async function assertKbCleanOnRelease(
   }
 }
 
-export async function runRelease(
-  input: ReleaseInput,
+export function requireReleaseConfig(
+  input: Pick<ReleaseInput, "caller">,
   deps: ReleaseDeps,
-): Promise<ReleaseResult> {
+): ReleaseConfig {
   const t = deps.t ?? T_RU;
   if (!isCoordinator(input.caller, deps.probes)) {
     throw new OrchestratorError(
@@ -3909,6 +3910,15 @@ export async function runRelease(
     );
   }
 
+  return cfg.config;
+}
+
+export async function runRelease(
+  input: ReleaseInput,
+  deps: ReleaseDeps,
+): Promise<ReleaseResult> {
+  const t = deps.t ?? T_RU;
+  const config = requireReleaseConfig(input, deps);
   // orchestrator §2 rev 20: the release-audit level must exist up front —
   // the checking agent is part of the pipeline, not an optional extra.
   const policyLoad = await deps.loadPolicy();
@@ -3940,7 +3950,28 @@ export async function runRelease(
   assertInstalledHookFresh(deps);
 
   // Step 1 — приёмка.
-  const { taskKey, executor, taskProjectId } = await acceptTask(input, deps);
+  const accepted = await acceptTask(input, deps);
+  const key = normalizeTaskKey(accepted.taskKey);
+  const locks = instOf(deps).prMergeLocks;
+  if (locks.has(key)) {
+    throw new OrchestratorError("release-refused", t("rel.prMergeInProgress", { taskKey: key }));
+  }
+  locks.set(key, "release");
+  try {
+    return await releaseAcceptedTask(input, deps, config, policyLoad, accepted);
+  } finally {
+    locks.delete(key);
+  }
+}
+
+async function releaseAcceptedTask(
+  input: ReleaseInput,
+  deps: ReleaseDeps,
+  config: ReleaseConfig,
+  policyLoad: PolicyLoad,
+  { taskKey, executor, taskProjectId }: Awaited<ReturnType<typeof acceptTask>>,
+): Promise<ReleaseResult> {
+  const t = deps.t ?? T_RU;
   if (deps.store.activeReleaseByTask(taskKey)) {
     throw new OrchestratorError(
       "release-in-progress",
@@ -3975,7 +4006,7 @@ export async function runRelease(
     return await runReleaseMergedUpstream(
       input,
       deps,
-      cfg.config!,
+      config,
       taskKey,
       executor,
       executor.project_id ?? taskProjectId ?? "",
@@ -4043,7 +4074,7 @@ export async function runRelease(
     deps,
     repo,
     recordedProjectId,
-    cfg.config,
+    config,
   );
   // §58.5: the task without a project anywhere is recorded under the
   // repository's, never the caller's.
@@ -4076,7 +4107,7 @@ export async function runRelease(
     }
     effectivePolicyLoad = projLoad;
   }
-  const project = resolveProject(cfg.config!, settingsProject);
+  const project = resolveProject(config, settingsProject);
   const commonDirRaw = await git(deps, repo, [
     "rev-parse",
     "--path-format=absolute",
@@ -7393,9 +7424,12 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
  * pr_state transition, not by notified_at.
  */
 async function prWatch(deps: ReleaseDeps): Promise<void> {
+  const { prMergeLocks, prMergeSeq } = instOf(deps);
   const t = deps.t ?? T_RU;
   const now = deps.now?.() ?? Date.now();
   for (const row of deps.store.trackedPrReleases()) {
+    const key = normalizeTaskKey(row.task_key);
+    if (prMergeLocks.get(key) === "pr-merge") continue;
     const prUrl = row.pr_url;
     if (!prUrl) continue;
     try {
@@ -7420,6 +7454,7 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
       // сбой/несоответствие контракту — ошибка провайдера, счётчик
       // до prErrorLimit тактов подряд.
       let view: PrView;
+      let seq = prMergeSeq.get(key);
       try {
         // §2 п.3: `gh pr view <url>` идёт по URL вне копии выкладки —
         // рабочий каталог нужен только провайдеру `command`. Опрос GitHub
@@ -7430,8 +7465,11 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
           provType === "command"
             ? await releaseProviderWorkDir(deps, row, row.repo_path)
             : "";
+        if (prMergeLocks.get(key) === "pr-merge") continue;
+        seq = prMergeSeq.get(key);
         view = await providerView(deps, prUrl, project, mainDir);
       } catch (e) {
+        if (seq !== prMergeSeq.get(key) || prMergeLocks.get(key) === "pr-merge") continue;
         deps.store.recordPrCheck(row.id, true, now);
         const fresh = deps.store.getRelease(row.id);
         if ((fresh?.pr_error_count ?? 0) >= timing.prErrorLimit) {
@@ -7451,6 +7489,7 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
         }
         continue;
       }
+      if (seq !== prMergeSeq.get(key)) continue;
       const state = view.state;
       if (state === "MERGED") {
         // §48.3 п.1а: при закрытых воротах переход в merging не начинается
@@ -8969,6 +9008,12 @@ async function finishPublished(
           url: fresh.pr_url,
         }),
       );
+      const id = fresh.settings_project_id;
+      const cfg = deps.loadReleaseConfig().config;
+      if (id && cfg?.projects[id]?.allowPrMerge &&
+          !prMergePermission(deps.store, id, resolveProject(cfg, id))) {
+        parts.push(t("rel.prMergeHint", { taskKey: fresh.task_key }));
+      }
     }
     if (fresh.kb_note) {
       parts.push(t("rel.kbNote", { note: fresh.kb_note }));

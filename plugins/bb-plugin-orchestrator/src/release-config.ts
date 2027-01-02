@@ -94,6 +94,7 @@ export interface ReleaseProjectLayer {
   checks?: string[];
   checksNice?: number;
   public?: boolean;
+  allowPrMerge?: boolean;
   docsMap?: Record<string, string[]>;
   leaks?: ReleaseLeaks;
   excluded?: boolean;
@@ -231,6 +232,7 @@ export interface ResolvedProject {
   checks: string[];
   checksNice: number;
   public: boolean;
+  allowPrMerge: boolean;
   /** r11.21 (PLUG-466): `public` set in THIS project's own layer
    * (`release.projects.<id>.public`), never from `defaults` — only it
    * overrides the fail-closed visibility probe of the release step. */
@@ -374,6 +376,13 @@ function parseLayer(
       } else {
         layer.checks = value.checks.map((c) => (c as string).trim());
       }
+    }
+  }
+  if (value.allowPrMerge !== undefined) {
+    if (typeof value.allowPrMerge !== "boolean") {
+      err(`${path}.allowPrMerge`, t("rc.isBool"));
+    } else {
+      layer.allowPrMerge = value.allowPrMerge;
     }
   }
   if (value.public !== undefined) {
@@ -875,6 +884,11 @@ export function parseReleaseConfig(
         }
       }
     }
+    if (ownLayer.allowPrMerge !== undefined &&
+        (ctx === "defaults" || layer.target?.action !== "pr" ||
+         (layer.prProvider?.type ?? "github") !== "github")) {
+      warn(`${ctx}.allowPrMerge`, t("rc.prMergeIgnored"));
+    }
     const pp = layer.postPublish;
     if (!pp) continue;
     const target = layer.target ?? { action: "push" as const, branch: "main" };
@@ -963,6 +977,7 @@ export function resolveProject(
     checks: layer.checks ?? [],
     checksNice: layer.checksNice ?? DEFAULT_CHECKS_NICE,
     public: isPublic,
+    allowPrMerge: own.allowPrMerge === true,
     ...(typeof own.public === "boolean" ? { ownPublic: own.public } : {}),
     ...(own.leaks?.machine !== undefined || own.leaks?.bbIds !== undefined
       ? {
